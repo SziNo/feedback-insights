@@ -10,6 +10,7 @@ The backend: one Python package and one container image. The command decides wha
 | `feedback-insights create-admin --username NAME` | creates an admin (password from a prompt or `--password-stdin`)      | A3    |
 | `feedback-insights cleanup`                      | deletes expired sessions and old failed-login rows (later a CronJob) | A3    |
 | `feedback-insights import-csv FILE [--dry-run]`  | the API's CSV import from a file, without a login; prints the report | A4    |
+| `feedback-insights eval [--sample N] [--seed S]` | tags the sample files, compares with the ground truth (no database)  | A5    |
 | `worker`                                         | the queue worker                                                     | A5    |
 | `digest`                                         | the weekly digest                                                    | A7    |
 
@@ -71,6 +72,9 @@ variable (never its value) and exit code 1.
 | `SESSION_MAX_HOURS`    | no       | `12`                        | a session ends this long after the login in any case                 |
 | `IMPORT_MAX_BYTES`     | no       | `10485760` (10 MiB)         | the largest CSV an import accepts; `413 file_too_large` above it     |
 | `IMPORT_MAX_ROWS`      | no       | `50000`                     | the most data rows in one CSV; `422 too_many_rows` above it          |
+| `AI_PROVIDER`          | no       | `fake`                      | who tags the items; only `fake` until the Bedrock provider (A6)      |
+| `MASK_PII`             | no       | `true`                      | mask e-mails and phone numbers before a text goes to the provider    |
+| `AI_BATCH_SIZE`        | no       | `10`                        | items per provider call (1–20)                                       |
 | `LOG_LEVEL`            | no       | `INFO`                      | `DEBUG`, `INFO`, `WARNING`, `ERROR`                                  |
 | `PORT`                 | no       | `8080`                      | the HTTP port                                                        |
 
@@ -156,6 +160,34 @@ docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate import-csv /d
 - **Export:** UTF-8 with a BOM (Excel opens it right), `\r\n` line ends. A text cell that starts with `=`, `+`, `-`,
   `@`, a tab or a carriage return gets a `'` in front, so a spreadsheet does not run it as a formula. Every export is
   written to `export_log` (who, which filters, how many rows) and to the `audit` log.
+
+## AI tagging
+
+A provider gives each item a sentiment (with a score from −1 to 1), an urgency, zero to three topics from the fixed
+list (each with a confidence) and a one-line summary. The schema is `ai/schema.py`; the values come from
+`vocabulary.py`, so a provider cannot answer with anything the database refuses. Every item of a batch is checked on
+its own: a missing or invalid answer fails that item only.
+
+- **Providers:** `fake` (keyword-based, deterministic, free; for local runs and the tests) and, from A6, `bedrock`.
+- **The star rating is never sent:** the mismatch list compares the stars with the sentiment read from the text.
+- **Masking** (`MASK_PII`, on by default): e-mail addresses become `[email]`, phone numbers `[phone]`, before the text
+  leaves the app. The database keeps the original. Turning it off logs a warning at start.
+
+> **Limits of the masking:** two regular expressions. A phone number is only recognised when it starts with `+` or `0`
+> (international, or a national trunk prefix as in the UK); a North American `415-555-1234` is not masked, nor a
+> number written with dots. Names, postal addresses and account numbers are not masked at all. It fits the sample
+> data; real data, especially from other countries, needs more than this.
+
+**Eval:** `feedback-insights eval` tags `feedback.csv` and compares the tags with `ground_truth.csv`: precision,
+recall and F1 per topic (micro and macro), sentiment and urgency accuracy with confusion matrices, and the same split
+by the item's kind (`normal`, `mismatch`, `injection`, `pii`). It reads files only and writes nothing. The `fake`
+provider shares the generator's vocabulary, so its high score is not a benchmark; only a real model's numbers say
+something.
+
+```bash
+uv run feedback-insights eval --sample 500 --seed 1      # one JSON report on stdout
+docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate eval --data-dir /data
+```
 
 ## Database
 

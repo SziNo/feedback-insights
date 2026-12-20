@@ -35,8 +35,9 @@ def main() -> None:
     # Imported here: a run with a given connection must not need the settings.
     from feedback_insights.cli import load_settings
     from feedback_insights.db import create_db_engine
+    from feedback_insights.settings import Settings
 
-    engine = create_db_engine(load_settings())
+    engine = create_db_engine(load_settings(Settings))
     try:
         with engine.connect() as conn:
             run(conn)

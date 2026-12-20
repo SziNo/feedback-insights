@@ -1,7 +1,8 @@
 """The single entry point of the image: `feedback-insights <command>`.
 
-One image runs as several processes on the platform (api, migrate, cleanup and
-import-csv now; worker and digest in later phases); the command decides which.
+One image runs as several processes on the platform (api, migrate, cleanup,
+import-csv and eval now; worker and digest in later phases); the command decides
+which.
 argparse is enough for a few subcommands and adds no dependency.
 """
 
@@ -16,6 +17,8 @@ import uvicorn
 from pydantic import ValidationError
 
 from feedback_insights import admin_cli, migrate
+from feedback_insights.ai import eval as ai_eval
+from feedback_insights.ai.provider import log_masking, make_provider
 from feedback_insights.app import create_app
 from feedback_insights.db import create_db_engine, utc_now
 from feedback_insights.generator import generate as gen
@@ -24,7 +27,7 @@ from feedback_insights.generator.write import write_all
 from feedback_insights.imports.parse import FileError
 from feedback_insights.imports.service import ImportBusyError, error_dicts, run_import
 from feedback_insights.logs import configure_logging
-from feedback_insights.settings import Settings
+from feedback_insights.settings import AiSettings, Settings
 from feedback_insights.vocabulary import ImportSource
 
 # The platform gives a pod 30 seconds after SIGTERM before it is killed; the
@@ -33,9 +36,9 @@ from feedback_insights.vocabulary import ImportSource
 GRACEFUL_SHUTDOWN_SECONDS = 20
 
 
-def load_settings() -> Settings:
+def load_settings[S: AiSettings](cls: type[S]) -> S:
     try:
-        return Settings()  # type: ignore[call-arg]  # values come from the environment
+        return cls()  # values come from the environment
     except ValidationError as exc:
         # One readable JSON line naming the bad variables, then exit 1. Only
         # field names and messages are printed, never the values: one of them
@@ -52,7 +55,7 @@ def load_settings() -> Settings:
 
 
 def run_api() -> None:
-    settings = load_settings()
+    settings = load_settings(Settings)
     configure_logging(settings.log_level)
     logging.getLogger("startup").info("starting api", extra={"port": settings.port})
     uvicorn.run(
@@ -70,7 +73,7 @@ def run_api() -> None:
 
 
 def run_migrate() -> None:
-    settings = load_settings()
+    settings = load_settings(Settings)
     configure_logging(settings.log_level)
     engine = create_db_engine(settings)
     try:
@@ -85,7 +88,7 @@ def run_migrate() -> None:
 
 
 def run_create_admin(username: str, password_stdin: bool) -> None:
-    settings = load_settings()
+    settings = load_settings(Settings)
     configure_logging(settings.log_level)
     log = logging.getLogger("admin")
     engine = create_db_engine(settings)
@@ -102,7 +105,7 @@ def run_create_admin(username: str, password_stdin: bool) -> None:
 
 
 def run_cleanup() -> None:
-    settings = load_settings()
+    settings = load_settings(Settings)
     configure_logging(settings.log_level)
     engine = create_db_engine(settings)
     try:
@@ -119,7 +122,7 @@ def run_import_csv(path: Path, dry_run: bool) -> None:
     """The API's import, from a file: for loading the sample data or a first
     export without logging in. The same checks, the same report, a job with
     source "cli"."""
-    settings = load_settings()
+    settings = load_settings(Settings)
     configure_logging(settings.log_level)
     log = logging.getLogger("import")
     try:
@@ -170,6 +173,31 @@ def run_import_csv(path: Path, dry_run: bool) -> None:
     )
 
 
+def run_eval(data_dir: Path, sample: int | None, seed: int) -> None:
+    """Tag the sample files with the configured provider and compare the tags
+    with the ground truth. Needs no database; with Bedrock (A6) it costs money,
+    so --sample keeps the run small."""
+    settings = load_settings(AiSettings)
+    configure_logging(settings.log_level)
+    log = logging.getLogger("eval")
+    log_masking(settings)
+    try:
+        items, truth = ai_eval.load_sample(data_dir)
+    except ai_eval.EvalDataError as exc:
+        log.error("eval refused", extra={"reason": str(exc)})
+        raise SystemExit(1) from None
+    chosen = ai_eval.choose(items, sample, seed)
+    report = ai_eval.run_eval(
+        make_provider(settings),
+        chosen,
+        truth,
+        batch_size=settings.ai_batch_size,
+        mask=settings.mask_pii,
+    )
+    # The report on stdout as one JSON object, like import-csv's.
+    print(json.dumps({"sample": sample, "seed": seed, **report}))
+
+
 def run_generate(seed: int, end_date: date, count: int, out_dir: Path) -> None:
     # No settings and no database: the generator only writes files.
     configure_logging("INFO")
@@ -177,6 +205,13 @@ def run_generate(seed: int, end_date: date, count: int, out_dir: Path) -> None:
     logging.getLogger("generate").info(
         "sample data written", extra={"outDir": str(out_dir), "rows": rows, "seed": seed}
     )
+
+
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -197,6 +232,14 @@ def main(argv: list[str] | None = None) -> None:
     import_csv.add_argument(
         "--dry-run", action="store_true", help="check and count only, write nothing"
     )
+    evaluate = commands.add_parser(
+        "eval", help="tag the sample files and compare the tags with the ground truth"
+    )
+    evaluate.add_argument("--data-dir", type=Path, default=Path("sample-data"))
+    evaluate.add_argument(
+        "--sample", type=_positive_int, default=None, help="tag only this many random items"
+    )
+    evaluate.add_argument("--seed", type=int, default=1, help="the seed of the sample")
     generate = commands.add_parser("generate", help="write the sample CSV files")
     generate.add_argument("--seed", type=int, default=gen.DEFAULT_SEED)
     generate.add_argument(
@@ -219,6 +262,8 @@ def main(argv: list[str] | None = None) -> None:
         run_cleanup()
     elif args.command == "import-csv":
         run_import_csv(args.file, args.dry_run)
+    elif args.command == "eval":
+        run_eval(args.data_dir, args.sample, args.seed)
     elif args.command == "generate":
         run_generate(args.seed, args.end_date, args.count, args.out_dir)
 

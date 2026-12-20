@@ -37,19 +37,19 @@ Kubernetes manifests, deploy) will live in a separate repository made from that 
 
 ## Phases
 
-| Phase | What                                                                      | Status |
-| ----- | ------------------------------------------------------------------------- | ------ |
-| A0    | the repository, rules and docs                                            | done   |
-| A1    | backend skeleton, minimal CI, branch ruleset                              | done   |
-| A2    | data model, migrations, the data generator                                | done   |
-| A3    | login and the two roles (admin, analyst)                                  | done   |
-| A4    | import, list with filters, full-text search, export                       | done   |
-| A5    | the provider interface, the `fake` provider, masking, queue, worker, eval | next   |
-| A6    | the `bedrock` provider                                                    |        |
-| A7    | human corrections, reprocessing, the weekly digest                        |        |
-| A8    | the frontend                                                              |        |
-| A9    | the full `docker compose`, Dependabot                                     |        |
-| (A10) | optional: natural-language filter                                         |        |
+| Phase | What                                                                      | Status                   |
+| ----- | ------------------------------------------------------------------------- | ------------------------ |
+| A0    | the repository, rules and docs                                            | done                     |
+| A1    | backend skeleton, minimal CI, branch ruleset                              | done                     |
+| A2    | data model, migrations, the data generator                                | done                     |
+| A3    | login and the two roles (admin, analyst)                                  | done                     |
+| A4    | import, list with filters, full-text search, export                       | done                     |
+| A5    | the provider interface, the `fake` provider, masking, queue, worker, eval | half: A5a (no queue yet) |
+| A6    | the `bedrock` provider                                                    |                          |
+| A7    | human corrections, reprocessing, the weekly digest                        |                          |
+| A8    | the frontend                                                              |                          |
+| A9    | the full `docker compose`, Dependabot                                     |                          |
+| (A10) | optional: natural-language filter                                         |                          |
 
 ## Run it locally
 

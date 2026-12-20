@@ -7,7 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from feedback_insights.cli import load_settings
-from feedback_insights.settings import Settings
+from feedback_insights.settings import AiSettings, Settings
 
 
 def test_valid_environment_gives_defaults(make_settings: Callable[..., Settings]) -> None:
@@ -69,7 +69,7 @@ def test_invalid_configuration_exits_with_readable_json(
     monkeypatch.delenv("DB_HOST")
 
     with pytest.raises(SystemExit) as excinfo:
-        load_settings()
+        load_settings(Settings)
 
     assert excinfo.value.code == 1
     err = capsys.readouterr().err
@@ -98,3 +98,30 @@ def test_import_limits_have_defaults_and_bounds(make_settings: Callable[..., Set
     assert settings.import_max_rows == 50_000
     with pytest.raises(ValidationError):
         make_settings(IMPORT_MAX_BYTES="0")
+
+
+def test_ai_settings_have_safe_defaults(make_settings: Callable[..., Settings]) -> None:
+    settings = make_settings()
+    assert settings.ai_provider == "fake"
+    assert settings.mask_pii is True  # masking is on unless turned off on purpose
+    assert settings.ai_batch_size == 10
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("AI_PROVIDER", "bedrock"), ("AI_BATCH_SIZE", "0"), ("AI_BATCH_SIZE", "21")],
+)
+def test_ai_settings_are_checked(
+    make_settings: Callable[..., Settings], name: str, value: str
+) -> None:
+    # "bedrock" is refused until the provider exists (A6), not accepted and
+    # silently replaced by the fake one.
+    with pytest.raises(ValidationError):
+        make_settings(**{name: value})
+
+
+def test_ai_settings_alone_need_no_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_BATCH_SIZE", "5")
+    settings = load_settings(AiSettings)
+    assert settings.ai_batch_size == 5
+    assert not isinstance(settings, Settings)

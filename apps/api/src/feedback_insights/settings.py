@@ -20,7 +20,9 @@ type Network = IPv4Network | IPv6Network
 DEFAULT_TRUSTED_PROXIES = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,fc00::/7,::1/128"
 
 
-class Settings(BaseSettings):
+class AiSettings(BaseSettings):
+    """The AI part alone: the eval command needs it, and no database."""
+
     model_config = SettingsConfigDict(
         # Environment variables only; unknown variables are ignored because the
         # pod's environment also holds Kubernetes' own variables.
@@ -29,6 +31,20 @@ class Settings(BaseSettings):
         frozen=True,
     )
 
+    # Which provider tags the items. Only "fake" until the Bedrock provider (A6).
+    ai_provider: Literal["fake"] = "fake"
+    # E-mail addresses and phone numbers become [email] and [phone] before a
+    # text goes to the provider. On unless someone turns it off on purpose.
+    mask_pii: bool = True
+    # Items per provider call: fewer calls, a lower cost per item with Bedrock;
+    # small enough that one bad answer does not waste much.
+    ai_batch_size: int = Field(default=10, ge=1, le=20)
+
+    # Here, not in Settings, because every command logs, the eval too.
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+
+
+class Settings(AiSettings):
     db_host: str
     db_port: int = Field(default=3306, ge=1, le=65535)
     db_name: str
@@ -61,7 +77,6 @@ class Settings(BaseSettings):
     import_max_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
     import_max_rows: int = Field(default=50_000, ge=1, le=500_000)
 
-    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     port: int = Field(default=8080, ge=1, le=65535)
 
     @field_validator("trusted_proxy_cidrs", mode="before")
