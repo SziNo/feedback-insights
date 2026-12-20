@@ -49,3 +49,59 @@ correct, and what went wrong. Short and honest.
   against the approved plan, and put it back before the review.
 - A mid-turn message ("Tell Claude what to change") arrived after the plan was approved. Claude Code stopped and asked.
   Until then it had only run `git init` and set the local e-mail.
+
+---
+
+## Phase A1: backend skeleton, minimal CI, ruleset
+
+### Done on its own
+
+- Checked the current versions before writing code:
+  - the packages, the GitHub Actions and their commit SHAs, the base image digests;
+  - the actionlint checksum.
+- Chose the design within the plan:
+  - a plain ASGI middleware;
+  - our own JSON formatter;
+  - the right-to-left `X-Forwarded-For` walk;
+  - health endpoints outside `/api`;
+  - route templates as metric labels;
+  - mypy strict;
+  - no uv cache in CI.
+- Switched the test client's dependency from httpx to httpx2 after Starlette's deprecation warning (not in the plan,
+  written in the notes).
+- Turned the manual SIGTERM check into a smoke-test script that CI runs, with a fake hanging database to get a request
+  in flight.
+
+### Corrected or added by Szino
+
+- The notes link to `CLAUDE.md` instead of copying it (a living document, the copy would drift).
+- The README names the platform template and the planned platform repository.
+- **No test push to `main` after the ruleset:** if the ruleset were wrong, the push would really land. Instead the
+  ruleset is read back from the API.
+
+### Unsure or wrong
+
+- `logging.py` was first named after the standard library module. It worked, because the imports are absolute, but it
+  would confuse a reader, so it was renamed `logs.py`.
+- First test of the drain: the shutdown took 10 seconds, not the expected 2. The cause: PyMySQL reads the MySQL
+  handshake with the read timeout (10 s), not the connect timeout. This was not a bug in the drain, but the comment in
+  `db.py` was wrong, and it was corrected.
+- A cleanup step in a shell command first tried to remove a line with a multi-line `sed` pattern that cannot match. It
+  did nothing; the change was then made with a short Python script.
+- zizmor ran locally only in `--offline` mode (Claude Code does not read Szino's GitHub token); its online checks run
+  in CI.
+
+### The ruleset, applied
+
+- Applied after Szino's OK with `gh api --method POST repos/SziNo/feedback-insights/rulesets --input
+.github/rulesets/main.json`, once CI had run green on the A1 pull request.
+- Read back from the API:
+  - `enforcement: active`;
+  - target `~DEFAULT_BRANCH`, no bypass actors;
+  - rules `deletion`, `non_fast_forward`, `pull_request` (0 approvals, threads must be resolved) and
+    `required_status_checks` (`backend`, `image`, `lint`, each bound to GitHub Actions `15368`, strict).
+- The branch view (`/rules/branches/main`) lists the same four rules for `main`.
+- No test push was made.
+- Recording this, Claude Code piped the Prettier check into `tail`, which hid its exit code, so an unformatted log
+  was committed. CI's `lint` job failed and the new ruleset blocked the merge (`BLOCKED`), as it should. Fixed in the
+  next commit. Lesson: never pipe a check whose exit code matters.

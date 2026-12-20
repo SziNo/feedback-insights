@@ -1,0 +1,78 @@
+import json
+from collections.abc import Callable
+from ipaddress import ip_network
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from feedback_insights.cli import load_settings
+from feedback_insights.settings import Settings
+
+
+def test_valid_environment_gives_defaults(make_settings: Callable[..., Settings]) -> None:
+    settings = make_settings()
+    assert settings.port == 8080
+    assert settings.db_tls is False
+    assert ip_network("10.0.0.0/8") in settings.trusted_proxy_cidrs
+
+
+def test_wrong_type_is_an_error(make_settings: Callable[..., Settings]) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        make_settings(DB_PORT="not-a-number")
+    assert {err["loc"][0] for err in excinfo.value.errors()} == {"db_port"}
+
+
+def test_trusted_proxies_from_a_comma_list(make_settings: Callable[..., Settings]) -> None:
+    settings = make_settings(TRUSTED_PROXY_CIDRS="10.1.0.0/16, 2001:db8::/32")
+    assert settings.trusted_proxy_cidrs == (ip_network("10.1.0.0/16"), ip_network("2001:db8::/32"))
+
+
+def test_invalid_cidr_is_an_error(make_settings: Callable[..., Settings]) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(TRUSTED_PROXY_CIDRS="10.0.0.0/33")
+
+
+def test_missing_ca_bundle_fails_at_start(make_settings: Callable[..., Settings]) -> None:
+    with pytest.raises(ValidationError, match="file not found"):
+        make_settings(DB_TLS="true", DB_TLS_CA_PATH="/nonexistent/rds-ca.pem")
+
+
+def test_existing_ca_bundle_is_accepted(
+    make_settings: Callable[..., Settings], tmp_path: Path
+) -> None:
+    bundle = tmp_path / "ca.pem"
+    bundle.write_text("placeholder")
+    assert make_settings(DB_TLS_CA_PATH=str(bundle)).db_tls_ca_path == bundle
+
+
+def test_password_is_never_shown(make_settings: Callable[..., Settings]) -> None:
+    settings = make_settings(DB_PASSWORD="s3cr3t-value")
+    assert "s3cr3t-value" not in repr(settings)
+    assert "s3cr3t-value" not in str(settings.model_dump())
+
+
+def test_password_with_special_characters_survives_the_url(
+    make_settings: Callable[..., Settings],
+) -> None:
+    settings = make_settings(DB_PASSWORD="p@ss:w/rd#?")
+    assert settings.database_url.password == "p@ss:w/rd#?"
+
+
+def test_invalid_configuration_exits_with_readable_json(
+    make_settings: Callable[..., Settings],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    make_settings(DB_PASSWORD="s3cr3t-value")
+    monkeypatch.setenv("DB_PORT", "99999")
+    monkeypatch.delenv("DB_HOST")
+
+    with pytest.raises(SystemExit) as excinfo:
+        load_settings()
+
+    assert excinfo.value.code == 1
+    err = capsys.readouterr().err
+    assert "s3cr3t-value" not in err
+    report = json.loads(err)
+    assert {p["variable"] for p in report["errors"]} == {"DB_HOST", "DB_PORT"}

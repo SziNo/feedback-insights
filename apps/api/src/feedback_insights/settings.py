@@ -1,0 +1,79 @@
+"""Configuration, only from environment variables.
+
+The platform injects every value (the database password from Secrets Manager) as an
+environment variable, so the app reads nothing else: no .env file, no config file.
+Locally, `uv run --env-file .env` or compose's `env_file` fill the environment.
+"""
+
+from ipaddress import IPv4Network, IPv6Network, ip_network
+from pathlib import Path
+from typing import Annotated, Literal
+
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from sqlalchemy import URL
+
+type Network = IPv4Network | IPv6Network
+
+# Private and loopback ranges: in the cluster the load balancer and the ingress
+# have such addresses; a public address never sits in front of the app.
+DEFAULT_TRUSTED_PROXIES = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,fc00::/7,::1/128"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        # Environment variables only; unknown variables are ignored because the
+        # pod's environment also holds Kubernetes' own variables.
+        env_file=None,
+        extra="ignore",
+        frozen=True,
+    )
+
+    db_host: str
+    db_port: int = Field(default=3306, ge=1, le=65535)
+    db_name: str
+    db_user: str
+    db_password: SecretStr
+    # RDS requires TLS; the local MySQL container has no certificate set up.
+    db_tls: bool = False
+    # Path to the CA bundle (e.g. the RDS bundle mounted into the pod). Without
+    # it, the system's CA store is used.
+    db_tls_ca_path: Path | None = None
+
+    # Comma-separated CIDRs whose X-Forwarded-For header is believed.
+    # NoDecode: the value is a plain comma list, not JSON.
+    trusted_proxy_cidrs: Annotated[tuple[Network, ...], NoDecode] = Field(
+        default=tuple(ip_network(c) for c in DEFAULT_TRUSTED_PROXIES.split(","))
+    )
+
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    port: int = Field(default=8080, ge=1, le=65535)
+
+    @field_validator("trusted_proxy_cidrs", mode="before")
+    @classmethod
+    def _split_cidrs(cls, value: object) -> object:
+        if isinstance(value, str):
+            return tuple(ip_network(part.strip()) for part in value.split(",") if part.strip())
+        return value
+
+    @field_validator("db_tls_ca_path")
+    @classmethod
+    def _ca_must_exist(cls, value: Path | None) -> Path | None:
+        # Fail at start, not at the first query, if the mounted bundle is missing.
+        if value is not None and not value.is_file():
+            raise ValueError(f"file not found: {value}")
+        return value
+
+    @property
+    def database_url(self) -> URL:
+        # URL.create escapes the password itself, so special characters from a
+        # generated secret cannot break the URL.
+        return URL.create(
+            "mysql+pymysql",
+            username=self.db_user,
+            password=self.db_password.get_secret_value(),
+            host=self.db_host,
+            port=self.db_port,
+            database=self.db_name,
+            query={"charset": "utf8mb4"},
+        )
