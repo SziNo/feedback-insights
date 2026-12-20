@@ -1,7 +1,7 @@
 """The single entry point of the image: `feedback-insights <command>`.
 
-One image runs as several processes on the platform (api and migrate now; worker
-and digest in later phases); the command decides which. argparse is enough for a few
+One image runs as several processes on the platform (api, migrate and cleanup now;
+worker and digest in later phases); the command decides which. argparse is enough for a few
 subcommands and adds no dependency.
 """
 
@@ -15,7 +15,7 @@ from pathlib import Path
 import uvicorn
 from pydantic import ValidationError
 
-from feedback_insights import migrate
+from feedback_insights import admin_cli, migrate
 from feedback_insights.app import create_app
 from feedback_insights.db import create_db_engine
 from feedback_insights.generator import generate as gen
@@ -81,6 +81,37 @@ def run_migrate() -> None:
         engine.dispose()
 
 
+def run_create_admin(username: str, password_stdin: bool) -> None:
+    settings = load_settings()
+    configure_logging(settings.log_level)
+    log = logging.getLogger("admin")
+    engine = create_db_engine(settings)
+    try:
+        password = admin_cli.read_password(password_stdin)
+        user_id = admin_cli.create_admin(engine, username, password)
+    except admin_cli.AdminError as exc:
+        # The reason only; the password is never logged.
+        log.error("admin not created", extra={"reason": str(exc)})
+        raise SystemExit(1) from None
+    finally:
+        engine.dispose()
+    log.info("admin created", extra={"userId": user_id})
+
+
+def run_cleanup() -> None:
+    settings = load_settings()
+    configure_logging(settings.log_level)
+    engine = create_db_engine(settings)
+    try:
+        deleted = admin_cli.cleanup(engine, settings)
+    except Exception:
+        logging.getLogger("cleanup").exception("cleanup failed")
+        raise SystemExit(1) from None
+    finally:
+        engine.dispose()
+    logging.getLogger("cleanup").info("cleanup done", extra={"deleted": deleted})
+
+
 def run_generate(seed: int, end_date: date, count: int, out_dir: Path) -> None:
     # No settings and no database: the generator only writes files.
     configure_logging("INFO")
@@ -95,6 +126,14 @@ def main(argv: list[str] | None = None) -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("api", help="run the HTTP API on port 8080")
     commands.add_parser("migrate", help="bring the database schema to the newest version")
+    create_admin = commands.add_parser("create-admin", help="create an admin user")
+    create_admin.add_argument("--username", required=True)
+    create_admin.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="read the password from the first line of stdin instead of a prompt",
+    )
+    commands.add_parser("cleanup", help="delete expired sessions and old login failures")
     generate = commands.add_parser("generate", help="write the sample CSV files")
     generate.add_argument("--seed", type=int, default=gen.DEFAULT_SEED)
     generate.add_argument(
@@ -111,6 +150,10 @@ def main(argv: list[str] | None = None) -> None:
         run_api()
     elif args.command == "migrate":
         run_migrate()
+    elif args.command == "create-admin":
+        run_create_admin(args.username, args.password_stdin)
+    elif args.command == "cleanup":
+        run_cleanup()
     elif args.command == "generate":
         run_generate(args.seed, args.end_date, args.count, args.out_dir)
 

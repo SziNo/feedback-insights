@@ -8,12 +8,14 @@ from fastapi import APIRouter, FastAPI
 from feedback_insights.db import create_db_engine
 from feedback_insights.errors import install_error_handlers
 from feedback_insights.middleware import RequestMiddleware
-from feedback_insights.routes import health
+from feedback_insights.routes import auth, health, users
 from feedback_insights.settings import Settings
 
 # Everything the frontend calls lives under /api: CloudFront sends /api/* to the
 # backend and everything else to the static frontend.
 api_router = APIRouter(prefix="/api")
+api_router.include_router(auth.router)
+api_router.include_router(users.router)
 
 
 def create_app(settings: Settings) -> FastAPI:

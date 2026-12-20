@@ -75,3 +75,11 @@ TOPIC_LABELS: dict[TopicCode, str] = {
     TopicCode.WARRANTY: "Warranty and repair",
     TopicCode.APP_WEBSITE: "App and website",
 }
+
+
+class Role(StrEnum):
+    """What a user may do: an analyst reads, filters, corrects and exports; an
+    admin also imports, reprocesses and manages users."""
+
+    ADMIN = "admin"
+    ANALYST = "analyst"

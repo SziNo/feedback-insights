@@ -12,7 +12,7 @@ from feedback_insights.vocabulary import TOPIC_LABELS
 
 pytestmark = pytest.mark.mysql
 
-CORE_TABLES = {"topic", "feedback", "feedback_topic"}
+CORE_TABLES = {"topic", "feedback", "feedback_topic", "app_user", "user_session", "login_failure"}
 
 
 def _tables(engine: Engine) -> set[str]:
@@ -46,7 +46,7 @@ def test_upgrade_twice_changes_nothing(mysql_engine: Engine) -> None:
     migrate.upgrade(mysql_engine)
     migrate.upgrade(mysql_engine)
     with mysql_engine.connect() as conn:
-        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0001"
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0002"
 
 
 def test_topic_rows_equal_the_vocabulary(mysql_engine: Engine) -> None:
@@ -77,6 +77,8 @@ def test_check_constraints_have_their_fixed_names(mysql_engine: Engine) -> None:
         "ck_feedback_sentiment_score_range",
         "ck_feedback_topic_source",
         "ck_feedback_topic_confidence_range",
+        "ck_app_user_role",
+        "ck_app_user_failed_logins_not_negative",
     }
 
 
@@ -93,6 +95,17 @@ def test_tables_use_utf8mb4(mysql_engine: Engine) -> None:
             ).scalars()
         )
     assert collations == {"utf8mb4_0900_ai_ci"}
+
+
+def test_downgrade_to_0001_keeps_the_feedback_tables(mysql_engine: Engine) -> None:
+    # Each migration can be undone on its own (the generated 0002 downgrade could
+    # not: it dropped an index a foreign key still needed).
+    migrate.upgrade(mysql_engine)
+    migrate.downgrade(mysql_engine, "0001")
+    tables = _tables(mysql_engine)
+    assert {"topic", "feedback", "feedback_topic"} <= tables
+    assert not tables & {"app_user", "user_session", "login_failure"}
+    migrate.upgrade(mysql_engine)
 
 
 def test_a_second_migrate_waits_for_the_lock(mysql_engine: Engine) -> None:

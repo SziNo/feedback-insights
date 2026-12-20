@@ -6,6 +6,7 @@ recycled after 30 minutes for the same reason.
 """
 
 import ssl
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import Engine, create_engine, text
@@ -55,3 +56,8 @@ def ping(engine: Engine) -> None:
     """Raise if the database does not answer."""
     with engine.connect() as conn:
         conn.execute(text("SELECT 1"))
+
+
+def utc_now() -> datetime:
+    """Now, in UTC, without tzinfo: the form MySQL DATETIME columns hold (see models.py)."""
+    return datetime.now(UTC).replace(tzinfo=None, microsecond=0)

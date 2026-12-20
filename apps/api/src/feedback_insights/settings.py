@@ -46,6 +46,14 @@ class Settings(BaseSettings):
         default=tuple(ip_network(c) for c in DEFAULT_TRUSTED_PROXIES.split(","))
     )
 
+    # The session cookie is sent only over HTTPS. Only the local compose turns it
+    # off, because it serves plain http on localhost.
+    cookie_secure: bool = True
+    # A session ends after this long without a request, and in any case this long
+    # after the login.
+    session_idle_minutes: int = Field(default=120, ge=5, le=24 * 60)
+    session_max_hours: int = Field(default=12, ge=1, le=7 * 24)
+
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     port: int = Field(default=8080, ge=1, le=65535)
 

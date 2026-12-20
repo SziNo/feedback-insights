@@ -270,3 +270,99 @@ graded by a copy of itself. The cost: the ground truth is the generator's intent
 may be read differently by a fair human.
 
 </details>
+
+---
+
+## Phase A3: login, two roles, sessions, CSRF, user management
+
+### 1. The database stores only the SHA-256 of the session token, but argon2id for passwords. Why not argon2 for both?
+
+<details>
+<summary>Answer</summary>
+
+argon2 is slow on purpose, so that guessing a password from its hash takes years. That only matters for secrets with
+little randomness, which is what people choose. The session token is 256 random bits: nobody can guess it from its
+SHA-256, however fast the hash is. A slow hash there would only make every request slower, because the token is checked
+on every request.
+
+</details>
+
+### 2. Why is the CSRF token stored as it is, when the session token is hashed?
+
+<details>
+<summary>Answer</summary>
+
+`GET /api/auth/me` must give the token back to a page that was reloaded, and a hash cannot be turned back into the
+token. Storing it plainly costs nothing in security: a CSRF token is only useful together with the victim's session
+cookie, which the database does not hold. (This changed from the plan; the notes say why.)
+
+</details>
+
+### 3. Login has no session yet, so it has no CSRF token. What stops a page on another site from logging a victim in?
+
+<details>
+<summary>Answer</summary>
+
+Login accepts only `application/json`. A plain HTML form on another site can send `text/plain`,
+`application/x-www-form-urlencoded` or `multipart/form-data` without asking anyone, but a cross-site request with
+`application/json` needs a CORS preflight, and the app allows no cross-site requests. So the browser never sends it.
+The tests check that the three other content types get `415` and no cookie.
+
+</details>
+
+### 4. Two `api` copies each handle a wrong password for the same user at the same moment. What would go wrong with `user.failed_logins += 1` in Python?
+
+<details>
+<summary>Answer</summary>
+
+Both copies read 3, both write 4: one failure is lost. An attacker spreading guesses over many copies would get more
+tries than the limit allows. `UPDATE ... SET failed_logins = failed_logins + 1` lets MySQL do the addition on the
+locked row, so every failure counts. The test with 20 parallel failures found 4 or 5 of 20 counted with the Python
+version.
+
+</details>
+
+### 5. The per-IP limit is 20 failures in 15 minutes. What happens on AWS if the app sees the load balancer's address instead of the client's?
+
+<details>
+<summary>Answer</summary>
+
+Every user then has the same "IP". Twenty failed logins by anyone, typos included, would answer `429` to everybody for
+15 minutes, and an attacker could do it on purpose at any time. The app takes the client IP from `X-Forwarded-For`,
+trusting only the proxies in `TRUSTED_PROXY_CIDRS`; whether that gives the real client on the CloudFront → load
+balancer → ingress chain must be checked in the platform's live test.
+
+</details>
+
+### 6. Why is there no "the last admin cannot be demoted" check?
+
+<details>
+<summary>Answer</summary>
+
+Through the API it could never fire: only an active admin can demote someone, and nobody can demote or disable
+themselves, so the acting admin always remains. The real danger is two admins demoting each other at the same moment.
+Both rows are therefore locked together (`SELECT ... FOR UPDATE`, in id order, so there is no deadlock), and under the
+lock the actor must still be an admin. The second request waits, then gets `403`.
+
+</details>
+
+### 7. A user is disabled while their browser is open. When are they logged out?
+
+<details>
+<summary>Answer</summary>
+
+At their next request. Disabling deletes their sessions, and every request reads the session together with the user's
+`is_active` from MySQL, so there is nothing cached in the browser or in any `api` copy that could keep them in.
+
+</details>
+
+### 8. Why does `create-admin` refuse an existing username instead of resetting its password?
+
+<details>
+<summary>Answer</summary>
+
+The command may be run again by accident, or by a script on every deploy. If it overwrote, a working admin's password
+would change behind their back. Resetting a password is an admin action in the app (`POST /api/users/{id}/password`),
+recorded in the audit log.
+
+</details>
