@@ -67,7 +67,15 @@ class RequestMiddleware:
         )
         # Shared with the route handlers and the exception handlers through
         # request.state, so error bodies can carry the same id.
-        scope.setdefault("state", {})["request_id"] = request_id
+        # The client IP is worked out once, here: the request log and the per-IP
+        # login limit must agree on who the client is.
+        peer = scope.get("client")
+        ip = client_ip(
+            peer[0] if peer else None, _header(scope, b"x-forwarded-for"), self.trusted_proxies
+        )
+        state = scope.setdefault("state", {})
+        state["request_id"] = request_id
+        state["client_ip"] = ip
 
         status = 500
         response_started = False
@@ -113,7 +121,6 @@ class RequestMiddleware:
             HTTP_REQUESTS.labels(method, route, str(status)).inc()
             HTTP_REQUEST_DURATION.labels(method, route).observe(duration)
             if path not in _QUIET_PATHS:
-                peer = scope.get("client")
                 request_logger.info(
                     "request",
                     extra={
@@ -121,11 +128,7 @@ class RequestMiddleware:
                         "path": path,
                         "status": status,
                         "durationMs": round(duration * 1000, 1),
-                        "ip": client_ip(
-                            peer[0] if peer else None,
-                            _header(scope, b"x-forwarded-for"),
-                            self.trusted_proxies,
-                        ),
+                        "ip": ip,
                         "requestId": request_id,
                     },
                 )

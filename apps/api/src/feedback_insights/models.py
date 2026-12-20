@@ -1,8 +1,9 @@
 """The database tables (SQLAlchemy 2, typed).
 
-Only the core of the domain lives here so far: feedback items, the fixed topic list
-and the link between them. The other tables (users, imports, corrections, digests)
-are added in the phase whose feature uses them, each with its own migration.
+The core of the domain (feedback items, the fixed topic list and the link between
+them, A2) and the login tables (users, sessions, failed logins, A3). The other
+tables (imports, corrections, digests) are added in the phase whose feature uses
+them, each with its own migration.
 
 All times are UTC. MySQL DATETIME holds no time zone, so every connection sets its
 session time zone to UTC (see db.py) and the code only writes UTC values.
@@ -18,6 +19,8 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    Index,
+    Integer,
     MetaData,
     Numeric,
     SmallInteger,
@@ -25,10 +28,18 @@ from sqlalchemy import (
     Text,
     false,
     func,
+    true,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
-from feedback_insights.vocabulary import Channel, Sentiment, Status, TopicSource, Urgency
+from feedback_insights.vocabulary import (
+    Channel,
+    Role,
+    Sentiment,
+    Status,
+    TopicSource,
+    Urgency,
+)
 
 # Fixed constraint names: a later migration that drops or changes a constraint has
 # to know its name, and MySQL's generated names differ between versions.
@@ -149,3 +160,75 @@ class FeedbackTopic(Base):
 
     feedback: Mapped[Feedback] = relationship(back_populates="topic_links")
     topic: Mapped[Topic] = relationship()
+
+
+class User(Base):
+    """A person who can log in. There is no public sign-up: admins create users."""
+
+    # USER is a MySQL keyword; app_user needs no quoting anywhere.
+    __tablename__ = "app_user"
+    __table_args__ = (
+        CheckConstraint("failed_logins >= 0", name="failed_logins_not_negative"),
+        TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    # A username, not an e-mail address: the app sends no e-mail, so an address
+    # would be personal data with no use. The collation is case-insensitive, so
+    # "Admin" and "admin" cannot both exist.
+    username: Mapped[str] = mapped_column(String(64), unique=True)
+    # The whole argon2id string: algorithm, parameters, salt and hash.
+    password_hash: Mapped[str] = mapped_column(String(255))
+    role: Mapped[Role] = mapped_column(str_enum(Role, "role"))
+    is_active: Mapped[bool] = mapped_column(server_default=true())
+    # Set when an admin chose the password: the user must replace it first.
+    must_change_password: Mapped[bool] = mapped_column(server_default=false())
+    # Failed logins in a row, and the lock they caused. In the database, not in
+    # memory: with several api copies an in-memory counter would protect nothing.
+    failed_logins: Mapped[int] = mapped_column(Integer, server_default="0")
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime)
+    password_changed_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class UserSession(Base):
+    """A logged-in browser. The session token is stored only as a hash: a leaked
+    table or backup gives no usable session."""
+
+    __tablename__ = "user_session"
+    __table_args__ = (TABLE_ARGS,)
+
+    # SHA-256 (hex) of the random token in the cookie.
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("app_user.id", ondelete="CASCADE"), index=True)
+    # The CSRF token the frontend sends in X-CSRF-Token. Stored as it is, unlike
+    # the session token: GET /api/auth/me must be able to hand it back to a
+    # reloaded page, and without the session cookie it is worth nothing.
+    csrf_token: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime)
+    # The absolute end; the idle timeout is counted from last_seen_at.
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    # Shown to the user and the admin later ("signed in from ..."); 45 fits IPv6.
+    ip: Mapped[str] = mapped_column(String(45))
+    user_agent: Mapped[str] = mapped_column(String(255))
+
+    user: Mapped[User] = relationship()
+
+
+class LoginFailure(Base):
+    """One failed login, by client IP: the per-IP limit counts these rows.
+
+    Not linked to a user: guesses at usernames that do not exist count as well.
+    """
+
+    __tablename__ = "login_failure"
+    __table_args__ = (Index(None, "ip", "created_at"), TABLE_ARGS)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    ip: Mapped[str] = mapped_column(String(45))
+    created_at: Mapped[datetime] = mapped_column(DateTime)

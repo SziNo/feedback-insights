@@ -27,6 +27,21 @@ def error_body(code: str, message: str, request_id: str | None) -> bytes:
     return json.dumps(error_payload(code, message, request_id)).encode()
 
 
+class ApiError(StarletteHTTPException):
+    """An HTTP error with its own machine-readable code, e.g. `csrf_failed`.
+
+    The status alone is not enough for the frontend: a 403 may mean "not your
+    role", "CSRF token missing" or "change your password first", and each needs a
+    different reaction.
+    """
+
+    def __init__(
+        self, status_code: int, code: str, message: str, headers: dict[str, str] | None = None
+    ) -> None:
+        super().__init__(status_code=status_code, detail=message, headers=headers)
+        self.code = code
+
+
 def _request_id(request: Request) -> str | None:
     return getattr(request.state, "request_id", None)
 
@@ -45,7 +60,11 @@ def install_error_handlers(app: FastAPI) -> None:
         message = exc.detail if isinstance(exc.detail, str) else HTTPStatus(exc.status_code).phrase
         return JSONResponse(
             status_code=exc.status_code,
-            content=error_payload(_code_for(exc.status_code), message, _request_id(request)),
+            content=error_payload(
+                exc.code if isinstance(exc, ApiError) else _code_for(exc.status_code),
+                message,
+                _request_id(request),
+            ),
             headers=exc.headers,
         )
 

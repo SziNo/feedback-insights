@@ -5,8 +5,8 @@ survey answers and chats. An AI model tags every item (sentiment, topics from a 
 summary). The tags are stored in plain database columns, so the team can filter, search and follow trends over time
 with SQL. It is not a chatbot.
 
-> **Status:** under construction. The backend skeleton (A1), the database schema and the sample data (A2) are done;
-> the features come in the next phases.
+> **Status:** under construction. The backend skeleton (A1), the database schema and the sample data (A2), login and
+> the two roles (A3) are done; the features come in the next phases.
 
 ## The data is generated
 
@@ -41,8 +41,8 @@ Kubernetes manifests, deploy) will live in a separate repository made from that 
 | A0    | the repository, rules and docs                                            | done   |
 | A1    | backend skeleton, minimal CI, branch ruleset                              | done   |
 | A2    | data model, migrations, the data generator                                | done   |
-| A3    | login and the two roles (admin, analyst)                                  | next   |
-| A4    | import, list with filters, full-text search, export                       |        |
+| A3    | login and the two roles (admin, analyst)                                  | done   |
+| A4    | import, list with filters, full-text search, export                       | next   |
 | A5    | the provider interface, the `fake` provider, masking, queue, worker, eval |        |
 | A6    | the `bedrock` provider                                                    |        |
 | A7    | human corrections, reprocessing, the weekly digest                        |        |
@@ -56,6 +56,7 @@ Kubernetes manifests, deploy) will live in a separate repository made from that 
 cp .env.example .env        # then change the passwords
 docker compose up --build   # MySQL 9.7, the migration, then the API on localhost:8080
 curl localhost:8080/readyz
+docker compose run --rm migrate create-admin --username admin   # the first admin; asks for a password
 ```
 
 How to run the API without Docker, the settings and the tests: [`apps/api/README.md`](apps/api/README.md).

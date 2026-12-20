@@ -11,17 +11,25 @@ database). Start one with:
 
 import os
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
+from argon2 import PasswordHasher
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, make_url, text
+from sqlalchemy.orm import Session
 
 from feedback_insights import migrate
 from feedback_insights.app import create_app
+from feedback_insights.auth import passwords
+from feedback_insights.auth.deps import get_now
 from feedback_insights.db import create_db_engine
+from feedback_insights.models import User
 from feedback_insights.settings import Settings
+from feedback_insights.vocabulary import Role
 
 # The base environment of a valid configuration; tests override single values.
 BASE_ENV = {
@@ -37,7 +45,7 @@ BASE_ENV = {
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     # A developer's own DB_* variables must not leak into the tests.
     for name in list(os.environ):
-        if name.startswith(("DB_", "TRUSTED_PROXY_", "LOG_LEVEL", "PORT")):
+        if name.startswith(("DB_", "TRUSTED_PROXY_", "LOG_LEVEL", "PORT", "COOKIE_", "SESSION_")):
             monkeypatch.delenv(name)
 
 
@@ -97,10 +105,105 @@ def mysql_engine(
 
 @pytest.fixture
 def db(mysql_engine: Engine) -> Iterator[Engine]:
-    """A database at the newest schema, with no feedback rows before and after the test."""
+    """A database at the newest schema, with no data rows before and after the test
+    (the topic list stays: the migration wrote it)."""
     migrate.upgrade(mysql_engine)
-    with mysql_engine.begin() as conn:
-        conn.execute(text("DELETE FROM feedback"))
+    _clear(mysql_engine)
     yield mysql_engine
-    with mysql_engine.begin() as conn:
-        conn.execute(text("DELETE FROM feedback"))
+    _clear(mysql_engine)
+
+
+def _clear(engine: Engine) -> None:
+    with engine.begin() as conn:
+        # Sessions go with their users (ON DELETE CASCADE), links with their items.
+        for table in ("feedback", "app_user", "login_failure"):
+            conn.execute(text(f"DELETE FROM {table}"))  # noqa: S608  # fixed names
+
+
+# --- login and sessions ------------------------------------------------------------
+
+# Cheap argon2 parameters: the default (64 MiB, 3 passes) would make the hundreds
+# of logins in the tests slow. test_passwords.py checks the defaults themselves.
+CHEAP_HASHER = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
+PASSWORD = "correct-horse-battery"
+START = datetime(2026, 12, 1, 9, 0)
+
+
+@pytest.fixture(autouse=True)
+def cheap_hasher() -> Iterator[None]:
+    passwords.set_hasher(CHEAP_HASHER)
+    yield
+    passwords.set_hasher(PasswordHasher())
+
+
+@dataclass
+class Clock:
+    """The app's clock in the tests: moved by hand over idle and lock times."""
+
+    now: datetime = START
+
+    def advance(self, **delta: float) -> None:
+        self.now += timedelta(**delta)
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+@pytest.fixture
+def auth_app(
+    db: Engine,
+    make_settings: Callable[..., Settings],
+    mysql_env: dict[str, str],
+    clock: Clock,
+) -> FastAPI:
+    app = create_app(make_settings(**mysql_env, COOKIE_SECURE="true"))
+    app.dependency_overrides[get_now] = lambda: clock.now
+    return app
+
+
+@pytest.fixture
+def new_client(auth_app: FastAPI) -> Iterator[Callable[..., TestClient]]:
+    """Each call gives a separate browser (its own cookies), over https so the
+    Secure cookie is sent back as a real browser would."""
+    opened: list[TestClient] = []
+
+    def _new(ip: str = "203.0.113.10") -> TestClient:
+        client = make_client(auth_app, base_url="https://testserver", client=(ip, 50000))
+        client.__enter__()
+        opened.append(client)
+        return client
+
+    yield _new
+    for client in opened:
+        client.__exit__(None, None, None)
+
+
+def add_user(
+    engine: Engine,
+    username: str,
+    role: Role = Role.ANALYST,
+    password: str = PASSWORD,
+    **fields: Any,
+) -> int:
+    with Session(engine) as session:
+        user = User(
+            username=username,
+            password_hash=passwords.hash_password(password),
+            role=role,
+            password_changed_at=START,
+            created_at=START,
+            **fields,
+        )
+        session.add(user)
+        session.commit()
+        return user.id
+
+
+def log_in(client: TestClient, username: str, password: str = PASSWORD) -> str:
+    """Log in and return the CSRF token."""
+    response = client.post("/api/auth/login", json={"username": username, "password": password})
+    assert response.status_code == 200, response.text
+    token: str = response.json()["csrfToken"]
+    return token

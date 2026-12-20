@@ -2743,3 +2743,1422 @@ migrate:
     mysql:
       condition: service_healthy
 ```
+
+## Phase A3: login, two roles, sessions, CSRF, user management
+
+### What was built
+
+- **Three tables** (migration `0002_users_and_sessions`): `app_user`, `user_session`, `login_failure`.
+- **Login and sessions** (`auth/`): argon2id passwords, server-side sessions in MySQL, CSRF tokens, the failed-login
+  limits per account and per client IP.
+- **Eight endpoints:** `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `POST /api/auth/password`;
+  and for admins `GET`/`POST /api/users`, `PATCH /api/users/{id}`, `POST /api/users/{id}/password`.
+- **Two commands:** `feedback-insights create-admin` (the first admin) and `feedback-insights cleanup` (expired
+  sessions and old failed-login rows; later a CronJob).
+- **One error format, now with own codes** (`ApiError`): `not_authenticated`, `invalid_credentials`, `csrf_failed`,
+  `password_change_required`, `forbidden`, `too_many_attempts`, `unsupported_media_type`, `wrong_password`,
+  `password_policy`, `conflict`.
+- The middleware works out the client IP once and keeps it in `request.state`.
+- `auth_logins_total{result}` metric; `auth` and `audit` log lines.
+- Compose sets `COOKIE_SECURE=false` for local http.
+
+### Why: the decisions
+
+The design itself (opaque token, sessions in MySQL, CSRF token with the session, argon2id, counters in the database,
+temporary passwords, `create-admin`) was decided in A0. A3 decided the details.
+
+**Users and tables**
+
+- **A `username`, not an e-mail address:** the app sends no e-mail, so an address would be personal data with no use.
+- **`app_user` and `user_session`**, because `USER` is a MySQL keyword. **Rejected:** quoting `user` everywhere.
+- **The username's uniqueness is case-insensitive** through the table collation, so `Admin` and `admin` cannot both
+  exist (a test creates `ANNA` next to `anna` and gets `409`).
+
+**Sessions**
+
+- **The cookie holds a 256-bit random token; the database holds only its SHA-256.** A leaked table or backup gives no
+  live session. A plain hash is enough because the token is random; argon2 is for passwords, which people choose.
+- **Cookie flags:** `HttpOnly` (scripts cannot read it, so an XSS bug cannot steal it), `Secure`, `SameSite=Lax`,
+  `Path=/api`. **Rejected:** `SameSite=Strict` (a link to the app from a chat message would arrive logged out; CSRF is
+  covered by the token anyway); the `__Host-` prefix (it needs `Path=/` and `Secure`, so local http would break).
+- **Idle timeout 2 hours, absolute 12 hours** (settings). `last_seen_at` is written at most once a minute, not on every
+  request.
+- **Every request reads the session and its user in one query**, including `is_active`. Logout, disabling a user and a
+  password change take effect on the next request, on every `api` copy. **Rejected:** JWT (decided in A0: it cannot be
+  revoked before it expires).
+- **A new session at every login and every password change** (no session fixation); a password change or an admin's
+  reset ends every other session of the user.
+- **Expired sessions are cleaned up twice** (Szino's addition): at login, the user's own expired sessions are deleted;
+  `feedback-insights cleanup` deletes all the others and the old `login_failure` rows. It will run as a CronJob, like
+  `digest`.
+
+**CSRF**
+
+- **The check sits in the one dependency every session-based request passes through** (`current_auth`), so no endpoint
+  can forget it. Any method other than GET, HEAD and OPTIONS must send the session's token in `X-CSRF-Token`; it is
+  compared with `hmac.compare_digest`.
+- **Changed from the plan: the CSRF token is stored as it is, not hashed.** `GET /api/auth/me` must hand it back to a
+  reloaded page, which a hash cannot do. A CSRF token without the session cookie is worth nothing, so storing it plainly
+  gives an attacker with the table nothing. The session token stays hashed. **Rejected:** a new CSRF token at every
+  `me` (two open tabs would keep invalidating each other); deriving it from the session token with an HMAC (works, but
+  one more mechanism to explain for no gain).
+- **Login has no session yet, so no CSRF token.** What protects it: login accepts only `application/json`. A page on
+  another site can send `text/plain` or a form without asking, but `application/json` needs a CORS preflight, and the
+  app allows no cross-site requests. The tests check that `text/plain`, form-encoded and multipart logins get `415`
+  (Szino's addition), and that no cookie is set.
+
+**Passwords**
+
+- **argon2id with `argon2-cffi`'s defaults** (RFC 9106 low-memory profile: 64 MiB, 3 passes; about 40 ms per check
+  here). A hash with older parameters is replaced at the next login, so raising the cost later needs no migration.
+  The routes are plain `def`, so the blocking check runs in FastAPI's thread pool.
+- **The policy (NIST SP 800-63B):** 12 to 128 characters, not the username (ignoring case and spaces), no composition
+  rules. The upper limit stops a hashing DoS with a megabyte "password".
+- **The tests use cheap argon2 parameters** through an autouse fixture; one test checks the real defaults.
+
+**Failed logins**
+
+- **Per account:** 5 wrong passwords in a row lock it for 15 minutes; then the counter starts again. A success resets
+  it. A right password on a locked or disabled account is refused but not counted.
+- **The counter grows atomically** (Szino's addition): `UPDATE ... SET failed_logins = failed_logins + 1` in SQL, then,
+  in the same transaction (the UPDATE keeps the row locked), the new value is read and the lock is set. With several
+  `api` copies, a read-add-write in Python could lose failures. The test runs 20 failures in parallel threads, each
+  with its own connection, and expects exactly 20.
+  - The first version of that test passed even against a deliberately broken counter: all 20 threads used the same IP,
+    and deleting that IP's old `login_failure` rows takes an InnoDB lock on the index, which queued the transactions
+    one after the other. Now every thread uses its own IP; the broken counter then ends at 4 or 5 of 20, the real one
+    at 20.
+- **Per client IP:** 20 failures within 15 minutes give `429` with `Retry-After`. This also covers guessing usernames
+  that do not exist.
+- **Every failure looks the same:** the same `401 invalid_credentials` body for an unknown user, a wrong password, a
+  disabled or a locked account; and an unknown username is still checked against a dummy hash, so the timing does not
+  tell either. **Accepted risk:** whoever knows a username can lock that account for 15 minutes.
+- **The per-IP limit depends on seeing the real client IP** (Szino's addition). The client IP comes from
+  `X-Forwarded-For`, believed only from `TRUSTED_PROXY_CIDRS` (A1). On AWS the chain is CloudFront → load balancer →
+  ingress; if the app saw the ingress's or the load balancer's address for everybody, every user would share one "IP",
+  and 20 failed logins by anyone, an attacker included, would lock everybody out for 15 minutes. **This must be checked
+  in the platform's live test:** two different clients must appear with two different `ip` values in the request log.
+  It is also written in `apps/api/README.md`. Locally in compose this is already visible: every request comes from the
+  Docker bridge's gateway (`172.18.0.1`).
+
+**Roles and user management**
+
+- **Roles are checked on every request** from the database, so a role change applies to an open session at once.
+- **A temporary password blocks everything but `me`, `logout` and `password`** (`403 password_change_required`), for
+  admins too.
+- **Changed from the plan: no separate "last active admin" check.** While writing the tests it turned out that this
+  check could never fire through the API: the acting admin is an active admin, and nobody may demote or disable
+  themselves, so at least the actor always remains. The real danger is a race: two admins demoting each other at the
+  same moment, both passing their checks, and no admin left. So `PATCH` and the password reset lock the actor's row and
+  the target's row in one `SELECT ... FOR UPDATE` (in primary-key order, so two such requests cannot deadlock) and check
+  under the lock that the actor is still an active admin. A test runs the race with two threads: one request gets
+  `200`, the other `403`, and one admin remains. Without the lock the test failed 3 times out of 3.
+- **The unique index decides about duplicate usernames**, not a check before the insert, so two admins creating the
+  same name at once cannot both succeed.
+- **Admin changes are written to the `audit` log** with the actor's and the target's id.
+- **Unknown request fields are refused** (`extra="forbid"`), so a typo such as `isActiv` is a `422`, not silently
+  ignored.
+
+**`create-admin`**
+
+- The password comes from a hidden prompt (asked twice) or the first line of stdin (`--password-stdin`), never from an
+  argument, which would stay in the shell history and be visible in `ps`.
+- An existing username is refused (exit 1), never overwritten: re-running the command must not reset a working admin's
+  password.
+- The new admin has `must_change_password = false`: the operator chose the password, there is nobody to hand it over
+  to.
+
+**Logs and metrics**
+
+- `auth` lines: `login` with `result`, the client IP, and the user id on success. The username of a failed attempt is
+  not logged (it is often a password typed into the wrong field). Passwords are never logged; a compose run was checked
+  for that.
+- `auth_logins_total{result}`: a jump in `bad_credentials` is the first sign of password guessing.
+
+### How it works
+
+Every session-based request (`auth/deps.py`):
+
+```python
+def current_auth(request: Request, db: Db, now: Now, lifetime: Lifetime) -> Auth:
+    token = request.cookies.get(sessions.COOKIE_NAME)
+    row = sessions.find(db, token, now, lifetime) if token else None  # joins the user, checks is_active
+    if row is None:
+        raise ApiError(401, "not_authenticated", "Please log in.")
+    if request.method not in SAFE_METHODS:
+        sent = request.headers.get(CSRF_HEADER, "")
+        if not hmac.compare_digest(sent.encode(), row.csrf_token.encode()):
+            raise ApiError(403, "csrf_failed", "The CSRF token is missing or wrong.")
+    ...
+```
+
+The atomic failure counter (`auth/login.py`):
+
+```python
+db.execute(update(User).where(User.id == user_id).values(failed_logins=User.failed_logins + 1))
+failures = db.scalar(select(User.failed_logins).where(User.id == user_id))
+if failures is not None and failures >= max_failures:
+    db.execute(update(User).where(User.id == user_id)
+               .values(failed_logins=0, locked_until=now + LOCK_TIME))
+```
+
+The dependencies stack: `current_auth` (session + CSRF) → `current_user` (no temporary password) → `require_admin`
+(role). A route asks for the level it needs:
+
+```python
+@router.get("")
+def list_users(admin: Admin, db: Db) -> list[UserOut]: ...
+```
+
+### Results
+
+- **Tests:** 170 (93 without a database, 77 against MySQL 9.7), about 8 seconds locally. A2 had 102.
+- **Checks:** ruff, ruff format and mypy (strict, 51 files) are clean.
+- **Two concurrency tests were checked against deliberately broken code:** without the row locks the demotion race
+  failed 3 of 3 runs; with a read-add-write counter the parallel-failure test counted 4 or 5 of 20. The real code passed
+  every repeated run (9 runs of the race, 6 of the counter test).
+- **argon2id:** about 40 ms per check with the default parameters on this machine.
+- **Image:** 277 MB (unchanged). `create-admin` ran from the image with a read-only root filesystem and UID 10001; a
+  second run for the same name exited 1. The smoke test passed.
+- **Compose, with curl:** `migrate` → `api`; `create-admin` with `docker compose run`; login `200` with the cookie
+  (`HttpOnly; Max-Age=43200; Path=/api; SameSite=lax`, no `Secure` locally); `me` `200`; a POST without the CSRF
+  header `403 csrf_failed`, with it `201`; a form-encoded login `415`; logout `204`; the old cookie afterwards `401`;
+  `cleanup` ran. No password appeared in the logs.
+
+### The code, with its comments
+
+The tests are not copied here; they are in `apps/api/tests/`, and each test's name says what it proves.
+
+`apps/api/src/feedback_insights/auth/passwords.py`:
+
+```python
+"""Password hashing (argon2id) and the password policy.
+
+argon2-cffi's defaults follow RFC 9106's low-memory profile (64 MiB, 3 passes).
+A hash written with older parameters is replaced at the next successful login
+(`needs_rehash`), so raising the cost later needs no migration.
+"""
+
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError
+
+# NIST SP 800-63B: length matters, composition rules ("one digit, one symbol") do
+# not. The upper limit keeps a megabyte "password" from tying up the hasher.
+MIN_LENGTH = 12
+MAX_LENGTH = 128
+
+_hasher = PasswordHasher()
+_dummy_hash: str | None = None
+
+
+def set_hasher(hasher: PasswordHasher) -> None:
+    """For the tests: cheap parameters make hundreds of logins take no time."""
+    global _hasher, _dummy_hash
+    _hasher = hasher
+    _dummy_hash = None
+
+
+def hash_password(password: str) -> str:
+    return _hasher.hash(password)
+
+
+def verify_password(password_hash: str, password: str) -> bool:
+    try:
+        return _hasher.verify(password_hash, password)
+    except VerificationError, InvalidHashError:
+        return False
+
+
+def needs_rehash(password_hash: str) -> bool:
+    return _hasher.check_needs_rehash(password_hash)
+
+
+def burn_time(password: str) -> None:
+    """Verify against a throwaway hash, for a username that does not exist.
+
+    Without it, an unknown username would be refused in microseconds and a known
+    one after a full argon2 check: the timing alone would tell which usernames
+    exist.
+    """
+    global _dummy_hash
+    if _dummy_hash is None:
+        _dummy_hash = _hasher.hash("not-a-real-password-only-for-timing")
+    verify_password(_dummy_hash, password)
+
+
+def policy_problem(password: str, username: str) -> str | None:
+    """Why the password is not acceptable, or None."""
+    if len(password) < MIN_LENGTH:
+        return f"The password must be at least {MIN_LENGTH} characters long."
+    if len(password) > MAX_LENGTH:
+        return f"The password must be at most {MAX_LENGTH} characters long."
+    if password.strip().casefold() == username.strip().casefold():
+        return "The password must not be the username."
+    return None
+```
+
+`apps/api/src/feedback_insights/auth/sessions.py`:
+
+```python
+"""Server-side sessions.
+
+The cookie holds a random token (256 bits). The database holds only its SHA-256:
+a leaked table or backup gives nobody a usable session. A plain hash is enough
+here, unlike for passwords, because the token is random, not chosen by a person.
+
+Every request looks the session up together with its user, so a logout or a
+disabled user takes effect at once, on every api copy.
+"""
+
+import hashlib
+import secrets
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from sqlalchemy import delete, or_, select
+from sqlalchemy.orm import Session
+
+from feedback_insights.models import User, UserSession
+
+COOKIE_NAME = "fi_session"
+TOKEN_BYTES = 32
+# last_seen_at is written at most this often: one write per request would turn
+# every page view into a database write.
+TOUCH_INTERVAL = timedelta(minutes=1)
+USER_AGENT_MAX = 255
+
+
+@dataclass(frozen=True)
+class Lifetime:
+    idle: timedelta
+    absolute: timedelta
+
+
+def new_token() -> str:
+    return secrets.token_urlsafe(TOKEN_BYTES)
+
+
+def token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def create(
+    db: Session, user: User, now: datetime, lifetime: Lifetime, ip: str, user_agent: str
+) -> tuple[str, UserSession]:
+    """A new session for the user; returns the cookie token and the row."""
+    token = new_token()
+    row = UserSession(
+        id=token_hash(token),
+        user_id=user.id,
+        csrf_token=new_token(),
+        created_at=now,
+        last_seen_at=now,
+        expires_at=now + lifetime.absolute,
+        ip=ip,
+        user_agent=user_agent[:USER_AGENT_MAX],
+    )
+    db.add(row)
+    return token, row
+
+
+def find(db: Session, token: str, now: datetime, lifetime: Lifetime) -> UserSession | None:
+    """The live session of an active user for this token, or None."""
+    return db.scalars(
+        select(UserSession)
+        .join(UserSession.user)
+        .where(
+            UserSession.id == token_hash(token),
+            UserSession.expires_at > now,
+            UserSession.last_seen_at > now - lifetime.idle,
+            User.is_active.is_(True),
+        )
+    ).one_or_none()
+
+
+def touch(db: Session, row: UserSession, now: datetime) -> None:
+    if now - row.last_seen_at >= TOUCH_INTERVAL:
+        row.last_seen_at = now
+
+
+def end(db: Session, session_id: str) -> None:
+    db.execute(delete(UserSession).where(UserSession.id == session_id))
+
+
+def end_all_for(db: Session, user_id: int, keep: str | None = None) -> None:
+    """End every session of the user (except `keep`): after a password change or a
+    reset, or when the user is disabled."""
+    query = delete(UserSession).where(UserSession.user_id == user_id)
+    if keep is not None:
+        query = query.where(UserSession.id != keep)
+    db.execute(query)
+
+
+def delete_expired(
+    db: Session, now: datetime, lifetime: Lifetime, user_id: int | None = None
+) -> int:
+    """Delete sessions past their absolute or idle end; returns how many."""
+    query = delete(UserSession).where(
+        or_(UserSession.expires_at <= now, UserSession.last_seen_at <= now - lifetime.idle)
+    )
+    if user_id is not None:
+        query = query.where(UserSession.user_id == user_id)
+    return db.execute(query).rowcount  # type: ignore[attr-defined, no-any-return]
+```
+
+`apps/api/src/feedback_insights/auth/login.py`:
+
+```python
+"""The login check, with the failure counters that slow down password guessing.
+
+Two limits, both kept in MySQL because several api copies serve the same users:
+- per account: MAX_FAILURES wrong passwords in a row lock it for LOCK_TIME;
+- per client IP: IP_MAX_FAILURES failed logins within IP_WINDOW give a 429. This
+  one also covers guessing usernames that do not exist.
+
+Every failure looks the same to the client (one message, the same status, and an
+argon2 check even for an unknown username), so a login attempt never tells
+whether a username exists. Known trade-off: whoever knows a username can lock that
+account for LOCK_TIME. Acceptable for an internal tool.
+"""
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from enum import StrEnum
+
+from sqlalchemy import delete, select, update
+from sqlalchemy.orm import Session
+
+from feedback_insights.auth import passwords, sessions
+from feedback_insights.models import LoginFailure, User
+
+MAX_FAILURES = 5
+LOCK_TIME = timedelta(minutes=15)
+IP_MAX_FAILURES = 20
+IP_WINDOW = timedelta(minutes=15)
+
+
+class Result(StrEnum):
+    OK = "ok"
+    BAD_CREDENTIALS = "bad_credentials"
+    IP_LIMITED = "ip_limited"
+
+
+@dataclass(frozen=True)
+class Outcome:
+    result: Result
+    user: User | None = None
+    retry_after: int | None = None  # seconds, for IP_LIMITED
+
+
+def ip_retry_after(db: Session, ip: str, now: datetime) -> int | None:
+    """Seconds until this IP may try again, or None if it is below the limit."""
+    since = now - IP_WINDOW
+    recent = db.scalars(
+        select(LoginFailure.created_at)
+        .where(LoginFailure.ip == ip, LoginFailure.created_at > since)
+        .order_by(LoginFailure.created_at.desc())
+        .limit(IP_MAX_FAILURES)
+    ).all()
+    if len(recent) < IP_MAX_FAILURES:
+        return None
+    # The limit lifts when the oldest of the last IP_MAX_FAILURES leaves the window.
+    return max(1, int((recent[-1] + IP_WINDOW - now).total_seconds()))
+
+
+def record_failure(
+    db: Session,
+    ip: str,
+    now: datetime,
+    user_id: int | None = None,
+    max_failures: int = MAX_FAILURES,
+) -> None:
+    """Count one failed login for the IP and, if known, for the account.
+
+    The account counter grows with `failed_logins = failed_logins + 1` in SQL, not
+    read-add-write in Python: two api copies handling two wrong passwords at the
+    same moment would otherwise both write the same number and lose one. The
+    UPDATE also locks the row until commit, so reading the new value and setting
+    the lock in the same transaction is safe.
+    """
+    db.add(LoginFailure(ip=ip, created_at=now))
+    # Old rows of this IP are no longer needed for the limit (the index covers
+    # ip + created_at, so this is cheap). `feedback-insights cleanup` removes the rest.
+    db.execute(
+        delete(LoginFailure).where(
+            LoginFailure.ip == ip, LoginFailure.created_at <= now - IP_WINDOW
+        )
+    )
+    if user_id is None:
+        return
+    db.execute(update(User).where(User.id == user_id).values(failed_logins=User.failed_logins + 1))
+    failures = db.scalar(select(User.failed_logins).where(User.id == user_id))
+    if failures is not None and failures >= max_failures:
+        # The counter starts again, so after the lock a user has the full number
+        # of tries, not one.
+        db.execute(
+            update(User)
+            .where(User.id == user_id)
+            .values(failed_logins=0, locked_until=now + LOCK_TIME)
+        )
+
+
+def authenticate(
+    db: Session,
+    username: str,
+    password: str,
+    ip: str,
+    now: datetime,
+    lifetime: sessions.Lifetime,
+) -> Outcome:
+    """Check a login. The caller commits (also on failure: the counters must stay)."""
+    retry_after = ip_retry_after(db, ip, now)
+    if retry_after is not None:
+        return Outcome(Result.IP_LIMITED, retry_after=retry_after)
+
+    user = db.scalars(select(User).where(User.username == username)).one_or_none()
+    if user is None:
+        passwords.burn_time(password)
+        record_failure(db, ip, now)
+        return Outcome(Result.BAD_CREDENTIALS)
+
+    password_ok = passwords.verify_password(user.password_hash, password)
+    locked = user.locked_until is not None and user.locked_until > now
+    if not password_ok or locked or not user.is_active:
+        # Only a wrong password counts towards the account's lock; a right password
+        # on a locked or disabled account is refused without making it worse.
+        record_failure(db, ip, now, user_id=None if password_ok else user.id)
+        return Outcome(Result.BAD_CREDENTIALS)
+
+    if passwords.needs_rehash(user.password_hash):
+        user.password_hash = passwords.hash_password(password)
+    user.failed_logins = 0
+    user.locked_until = None
+    user.last_login_at = now
+    sessions.delete_expired(db, now, lifetime, user_id=user.id)
+    return Outcome(Result.OK, user=user)
+```
+
+`apps/api/src/feedback_insights/auth/deps.py`:
+
+```python
+"""FastAPI dependencies: the database session, the clock, the logged-in user.
+
+The CSRF check sits in `current_auth`, the one place every session-based request
+passes through, so no endpoint can forget it: a request that changes something
+(any method but GET/HEAD/OPTIONS) must carry the session's token in X-CSRF-Token.
+"""
+
+import hmac
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Annotated
+
+from fastapi import Depends, Request
+from sqlalchemy.orm import Session
+
+from feedback_insights.auth import sessions
+from feedback_insights.db import utc_now
+from feedback_insights.errors import ApiError
+from feedback_insights.models import User, UserSession
+from feedback_insights.settings import Settings
+from feedback_insights.vocabulary import Role
+
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+CSRF_HEADER = "X-CSRF-Token"
+
+
+def get_db(request: Request) -> Iterator[Session]:
+    # expire_on_commit=False: an object read before a commit can still be
+    # returned in the response without another query.
+    with Session(request.app.state.engine, expire_on_commit=False) as db:
+        yield db
+
+
+def get_now() -> datetime:
+    """The clock; the tests replace it to step over idle and lock times."""
+    return utc_now()
+
+
+def get_settings(request: Request) -> Settings:
+    settings: Settings = request.app.state.settings
+    return settings
+
+
+def get_lifetime(settings: Annotated[Settings, Depends(get_settings)]) -> sessions.Lifetime:
+    return sessions.Lifetime(
+        idle=timedelta(minutes=settings.session_idle_minutes),
+        absolute=timedelta(hours=settings.session_max_hours),
+    )
+
+
+def get_client_ip(request: Request) -> str:
+    # Set by RequestMiddleware from the trusted-proxy chain (client_ip.py).
+    ip: str = getattr(request.state, "client_ip", None) or "unknown"
+    return ip
+
+
+Db = Annotated[Session, Depends(get_db)]
+Now = Annotated[datetime, Depends(get_now)]
+Lifetime = Annotated[sessions.Lifetime, Depends(get_lifetime)]
+ClientIp = Annotated[str, Depends(get_client_ip)]
+
+
+@dataclass(frozen=True)
+class Auth:
+    user: User
+    session: UserSession
+
+
+def current_auth(request: Request, db: Db, now: Now, lifetime: Lifetime) -> Auth:
+    token = request.cookies.get(sessions.COOKIE_NAME)
+    row = sessions.find(db, token, now, lifetime) if token else None
+    if row is None:
+        raise ApiError(401, "not_authenticated", "Please log in.")
+    if request.method not in SAFE_METHODS:
+        sent = request.headers.get(CSRF_HEADER, "")
+        # compare_digest: the time taken does not reveal how much of it matched.
+        if not hmac.compare_digest(sent.encode(), row.csrf_token.encode()):
+            raise ApiError(403, "csrf_failed", "The CSRF token is missing or wrong.")
+    sessions.touch(db, row, now)
+    db.commit()
+    return Auth(user=row.user, session=row)
+
+
+CurrentAuth = Annotated[Auth, Depends(current_auth)]
+
+
+def current_user(auth: CurrentAuth) -> User:
+    """The logged-in user, once a temporary password has been replaced."""
+    if auth.user.must_change_password:
+        raise ApiError(
+            403, "password_change_required", "Please change your temporary password first."
+        )
+    return auth.user
+
+
+CurrentUser = Annotated[User, Depends(current_user)]
+
+
+def require_admin(user: CurrentUser) -> User:
+    if user.role is not Role.ADMIN:
+        raise ApiError(403, "forbidden", "This needs the admin role.")
+    return user
+
+
+Admin = Annotated[User, Depends(require_admin)]
+```
+
+`apps/api/src/feedback_insights/routes/auth.py`:
+
+```python
+"""Login, logout, the current user, and changing one's own password.
+
+The routes are plain `def`: argon2 and the database calls block, so FastAPI runs
+them in its thread pool and the event loop stays free.
+"""
+
+import logging
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Request, Response
+from pydantic import Field
+
+from feedback_insights.api_models import ApiModel, UtcDatetime
+from feedback_insights.auth import login, passwords, sessions
+from feedback_insights.auth.deps import ClientIp, CurrentAuth, Db, Lifetime, Now, get_settings
+from feedback_insights.errors import ApiError
+from feedback_insights.metrics import AUTH_LOGINS
+from feedback_insights.models import User, UserSession
+from feedback_insights.settings import Settings
+from feedback_insights.vocabulary import Role
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+logger = logging.getLogger("auth")
+
+BAD_CREDENTIALS = "Invalid username or password."
+
+
+class UserOut(ApiModel):
+    id: int
+    username: str
+    role: Role
+    is_active: bool
+    must_change_password: bool
+    last_login_at: UtcDatetime | None
+    locked_until: UtcDatetime | None
+    created_at: UtcDatetime
+
+
+class SessionOut(ApiModel):
+    user: UserOut
+    # The frontend keeps it in memory and sends it in X-CSRF-Token.
+    csrf_token: str
+
+
+class LoginIn(ApiModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=passwords.MAX_LENGTH)
+
+
+class PasswordChangeIn(ApiModel):
+    current_password: str = Field(min_length=1, max_length=passwords.MAX_LENGTH)
+    new_password: str = Field(min_length=1, max_length=passwords.MAX_LENGTH)
+
+
+def require_json(request: Request) -> None:
+    """Login has no session yet, so no CSRF token can protect it. What protects it
+    is this: a page on another site can send text/plain or a form to us without
+    asking, but not application/json; that needs a CORS preflight, and we allow no
+    cross-site requests."""
+    media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if media_type != "application/json":
+        raise ApiError(415, "unsupported_media_type", "Send the request as application/json.")
+
+
+def _set_cookie(response: Response, token: str, settings: Settings) -> None:
+    response.set_cookie(
+        sessions.COOKIE_NAME,
+        token,
+        max_age=settings.session_max_hours * 3600,
+        path="/api",
+        secure=settings.cookie_secure,
+        httponly=True,  # page scripts cannot read it, so an XSS bug cannot steal it
+        samesite="lax",
+    )
+
+
+def _session_out(user: User, row: UserSession) -> SessionOut:
+    return SessionOut(user=UserOut.model_validate(user), csrf_token=row.csrf_token)
+
+
+@router.post("/login", dependencies=[Depends(require_json)])
+def log_in(
+    body: LoginIn,
+    request: Request,
+    response: Response,
+    db: Db,
+    now: Now,
+    lifetime: Lifetime,
+    ip: ClientIp,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> SessionOut:
+    outcome = login.authenticate(db, body.username, body.password, ip, now, lifetime)
+    AUTH_LOGINS.labels(outcome.result.value).inc()
+    if outcome.result is login.Result.IP_LIMITED:
+        logger.warning("login", extra={"result": outcome.result.value, "ip": ip})
+        raise ApiError(
+            429,
+            "too_many_attempts",
+            "Too many failed logins. Please try again later.",
+            headers={"Retry-After": str(outcome.retry_after)},
+        )
+    if outcome.user is None:
+        # Commit the counters before refusing: they are the point of the check.
+        db.commit()
+        # The username is not logged: a failed attempt often has a password typed
+        # into the username field.
+        logger.info("login", extra={"result": outcome.result.value, "ip": ip})
+        raise ApiError(401, "invalid_credentials", BAD_CREDENTIALS)
+
+    user = outcome.user
+    # Always a new session at login: a session id planted before the login
+    # (session fixation) is never promoted.
+    token, row = sessions.create(db, user, now, lifetime, ip, request.headers.get("user-agent", ""))
+    db.commit()
+    _set_cookie(response, token, settings)
+    logger.info("login", extra={"result": outcome.result.value, "userId": user.id, "ip": ip})
+    return _session_out(user, row)
+
+
+@router.post("/logout", status_code=204)
+def log_out(
+    auth: CurrentAuth, db: Db, settings: Annotated[Settings, Depends(get_settings)]
+) -> Response:
+    sessions.end(db, auth.session.id)
+    db.commit()
+    response = Response(status_code=204)
+    response.delete_cookie(
+        sessions.COOKIE_NAME,
+        path="/api",
+        secure=settings.cookie_secure,
+        httponly=True,
+        samesite="lax",
+    )
+    logger.info("logout", extra={"userId": auth.user.id})
+    return response
+
+
+@router.get("/me")
+def me(auth: CurrentAuth) -> SessionOut:
+    """Who is logged in, with the CSRF token: a reloaded page gets it back here."""
+    return _session_out(auth.user, auth.session)
+
+
+@router.post("/password")
+def change_password(
+    body: PasswordChangeIn,
+    auth: CurrentAuth,
+    request: Request,
+    response: Response,
+    db: Db,
+    now: Now,
+    lifetime: Lifetime,
+    ip: ClientIp,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> SessionOut:
+    """Allowed with a temporary password too: that is how it gets replaced."""
+    user = auth.user
+    if not passwords.verify_password(user.password_hash, body.current_password):
+        # Someone with a stolen session must not get unlimited guesses either.
+        login.record_failure(db, ip, now, user_id=user.id)
+        db.commit()
+        raise ApiError(400, "wrong_password", "The current password is wrong.")
+    problem = passwords.policy_problem(body.new_password, user.username)
+    if problem is None and body.new_password == body.current_password:
+        problem = "The new password must differ from the current one."
+    if problem is not None:
+        raise ApiError(422, "password_policy", problem)
+
+    user.password_hash = passwords.hash_password(body.new_password)
+    user.must_change_password = False
+    user.password_changed_at = now
+    # Every other browser is logged out (one of them may be the reason for the
+    # change), and this one gets a fresh session as well.
+    sessions.end_all_for(db, user.id)
+    token, row = sessions.create(db, user, now, lifetime, ip, request.headers.get("user-agent", ""))
+    db.commit()
+    _set_cookie(response, token, settings)
+    logger.info("password changed", extra={"userId": user.id})
+    return _session_out(user, row)
+```
+
+`apps/api/src/feedback_insights/routes/users.py`:
+
+```python
+"""User management, admins only. There is no public sign-up and no e-mail: an
+admin creates a user with a temporary password and tells it to them; the user
+must replace it at the first login."""
+
+import logging
+
+from fastapi import APIRouter, Response
+from pydantic import Field
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from feedback_insights.api_models import ApiModel
+from feedback_insights.auth import passwords, sessions
+from feedback_insights.auth.deps import Admin, Db, Now
+from feedback_insights.errors import ApiError
+from feedback_insights.models import User
+from feedback_insights.routes.auth import UserOut
+from feedback_insights.vocabulary import Role
+
+router = APIRouter(prefix="/users", tags=["users"])
+# Every change an admin makes to an account is written here, with who did it.
+audit = logging.getLogger("audit")
+
+USERNAME_PATTERN = r"^[A-Za-z0-9._-]{3,64}$"
+
+
+class UserCreateIn(ApiModel):
+    username: str = Field(pattern=USERNAME_PATTERN)
+    role: Role
+    temporary_password: str = Field(min_length=1, max_length=passwords.MAX_LENGTH)
+
+
+class UserUpdateIn(ApiModel):
+    role: Role | None = None
+    is_active: bool | None = None
+
+
+class PasswordResetIn(ApiModel):
+    temporary_password: str = Field(min_length=1, max_length=passwords.MAX_LENGTH)
+
+
+def _check_policy(password: str, username: str) -> None:
+    problem = passwords.policy_problem(password, username)
+    if problem is not None:
+        raise ApiError(422, "password_policy", problem)
+
+
+def _lock_actor_and_target(db: Session, admin: User, user_id: int) -> User:
+    """Lock the acting admin's row and the target's row, in id order, and check
+    under the lock that the actor is still an active admin.
+
+    Without this, two admins demoting each other at the same moment would both
+    pass their checks and leave no admin at all. With it, the second one waits,
+    then finds it is no admin any more. One statement, rows locked in primary-key
+    order: two such requests cannot deadlock.
+    """
+    rows = db.scalars(
+        select(User)
+        .where(User.id.in_([admin.id, user_id]))
+        .order_by(User.id)
+        .with_for_update()
+        # Read the rows again under the lock, not from the session's cache.
+        .execution_options(populate_existing=True)
+    ).all()
+    by_id = {row.id: row for row in rows}
+    actor = by_id.get(admin.id)
+    if actor is None or actor.role is not Role.ADMIN or not actor.is_active:
+        raise ApiError(403, "forbidden", "This needs the admin role.")
+    target = by_id.get(user_id)
+    if target is None:
+        raise ApiError(404, "not_found", "No such user.")
+    return target
+
+
+@router.get("")
+def list_users(admin: Admin, db: Db) -> list[UserOut]:
+    users = db.scalars(select(User).order_by(User.username)).all()
+    return [UserOut.model_validate(u) for u in users]
+
+
+@router.post("", status_code=201)
+def create_user(body: UserCreateIn, admin: Admin, db: Db, now: Now) -> UserOut:
+    _check_policy(body.temporary_password, body.username)
+    user = User(
+        username=body.username,
+        password_hash=passwords.hash_password(body.temporary_password),
+        role=body.role,
+        must_change_password=True,
+        password_changed_at=now,
+        created_at=now,
+    )
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        # The unique index decides, not a check before the insert: two admins
+        # creating the same name at once cannot both succeed.
+        raise ApiError(409, "conflict", "This username is taken.") from None
+    audit.info("user created", extra={"actorId": admin.id, "targetId": user.id, "role": user.role})
+    return UserOut.model_validate(user)
+
+
+@router.patch("/{user_id}")
+def update_user(user_id: int, body: UserUpdateIn, admin: Admin, db: Db) -> UserOut:
+    user = _lock_actor_and_target(db, admin, user_id)
+    # Nobody may remove their own admin role or disable themselves. Together with
+    # the lock above this also keeps the last admin: only an admin can demote
+    # someone, and never themselves.
+    if user.id == admin.id and (body.role is Role.ANALYST or body.is_active is False):
+        raise ApiError(
+            409, "conflict", "You cannot remove your own admin role or disable yourself."
+        )
+    if body.role is not None:
+        user.role = body.role
+    if body.is_active is not None:
+        user.is_active = body.is_active
+        if not body.is_active:
+            # Logged out at once, not at the session's end.
+            sessions.end_all_for(db, user.id)
+    db.commit()
+    audit.info(
+        "user updated",
+        extra={
+            "actorId": admin.id,
+            "targetId": user.id,
+            "role": user.role,
+            "isActive": user.is_active,
+        },
+    )
+    return UserOut.model_validate(user)
+
+
+@router.post("/{user_id}/password", status_code=204)
+def reset_password(user_id: int, body: PasswordResetIn, admin: Admin, db: Db, now: Now) -> Response:
+    user = _lock_actor_and_target(db, admin, user_id)
+    _check_policy(body.temporary_password, user.username)
+    user.password_hash = passwords.hash_password(body.temporary_password)
+    user.must_change_password = True
+    user.password_changed_at = now
+    # A reset also lifts a lock: it is how an admin helps a locked-out user.
+    user.failed_logins = 0
+    user.locked_until = None
+    sessions.end_all_for(db, user.id)
+    db.commit()
+    audit.info("password reset", extra={"actorId": admin.id, "targetId": user.id})
+    return Response(status_code=204)
+```
+
+`apps/api/src/feedback_insights/admin_cli.py`:
+
+```python
+"""Command-line jobs around accounts: the first admin, and cleaning up old rows.
+
+`create-admin` exists because there is no public sign-up: someone must create the
+first admin, and every other user is then created by an admin in the app.
+"""
+
+import getpass
+import logging
+import re
+import sys
+from datetime import timedelta
+from typing import TextIO
+
+from sqlalchemy import Engine, delete, select
+from sqlalchemy.orm import Session
+
+from feedback_insights.auth import login, passwords, sessions
+from feedback_insights.db import utc_now
+from feedback_insights.models import LoginFailure, User
+from feedback_insights.settings import Settings
+from feedback_insights.vocabulary import Role
+
+logger = logging.getLogger("admin")
+
+USERNAME = re.compile(r"^[A-Za-z0-9._-]{3,64}$")
+
+
+class AdminError(Exception):
+    """A refusal to show the operator, without a stack trace."""
+
+
+def read_password(from_stdin: bool, stdin: TextIO | None = None) -> str:
+    # Never a command-line argument: it would stay in the shell history and be
+    # visible to every user of the machine in `ps`.
+    if from_stdin:
+        # sys.stdin is read at call time, not bound as a default when imported.
+        return (stdin or sys.stdin).readline().rstrip("\r\n")
+    first = getpass.getpass("Password: ")
+    if getpass.getpass("Password again: ") != first:
+        raise AdminError("the two passwords differ")
+    return first
+
+
+def create_admin(engine: Engine, username: str, password: str) -> int:
+    """Create an active admin; returns the new user's id."""
+    if not USERNAME.match(username):
+        raise AdminError("the username must be 3-64 letters, digits, '.', '_' or '-'")
+    problem = passwords.policy_problem(password, username)
+    if problem is not None:
+        raise AdminError(problem)
+    with Session(engine) as db:
+        if db.scalars(select(User.id).where(User.username == username)).first() is not None:
+            # Refused, not overwritten: re-running the command must never reset a
+            # working admin's password behind their back.
+            raise AdminError("this username exists already")
+        now = utc_now()
+        user = User(
+            username=username,
+            password_hash=passwords.hash_password(password),
+            role=Role.ADMIN,
+            # The operator chose this password; there is nobody to hand it over to.
+            must_change_password=False,
+            password_changed_at=now,
+            created_at=now,
+        )
+        db.add(user)
+        db.commit()
+        return user.id
+
+
+def cleanup(engine: Engine, settings: Settings) -> dict[str, int]:
+    """Delete expired sessions and login failures older than the per-IP window.
+
+    Logins already remove the user's own expired sessions; this removes the rest
+    (users who never come back). On the platform: a CronJob, like `digest`.
+    """
+    now = utc_now()
+    lifetime = sessions.Lifetime(
+        idle=timedelta(minutes=settings.session_idle_minutes),
+        absolute=timedelta(hours=settings.session_max_hours),
+    )
+    with Session(engine) as db:
+        expired = sessions.delete_expired(db, now, lifetime)
+        failures = db.execute(
+            delete(LoginFailure).where(LoginFailure.created_at <= now - login.IP_WINDOW)
+        ).rowcount  # type: ignore[attr-defined]
+        db.commit()
+    return {"sessions": expired, "loginFailures": int(failures)}
+```
+
+`apps/api/src/feedback_insights/api_models.py`:
+
+```python
+"""Shared pieces of the JSON request and response models."""
+
+from datetime import UTC, datetime
+from typing import Annotated
+
+from pydantic import AfterValidator, BaseModel, ConfigDict
+from pydantic.alias_generators import to_camel
+
+
+def _as_utc(value: datetime) -> datetime:
+    # The database holds naive UTC times; marking them UTC makes the JSON say
+    # "...Z", so a browser in any time zone reads them right.
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+
+type UtcDatetime = Annotated[datetime, AfterValidator(_as_utc)]
+
+
+class ApiModel(BaseModel):
+    """camelCase in JSON (the frontend's convention), snake_case in Python."""
+
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        validate_by_name=True,
+        validate_by_alias=True,
+        from_attributes=True,
+        # Unknown fields are refused: a typo in a request ("isActiv") must not be
+        # ignored silently.
+        extra="forbid",
+    )
+```
+
+`apps/api/src/feedback_insights/models.py`:
+
+```python
+"""The database tables (SQLAlchemy 2, typed).
+
+The core of the domain (feedback items, the fixed topic list and the link between
+them, A2) and the login tables (users, sessions, failed logins, A3). The other
+tables (imports, corrections, digests) are added in the phase whose feature uses
+them, each with its own migration.
+
+All times are UTC. MySQL DATETIME holds no time zone, so every connection sets its
+session time zone to UTC (see db.py) and the code only writes UTC values.
+"""
+
+from datetime import datetime
+from decimal import Decimal
+from enum import StrEnum
+
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Index,
+    Integer,
+    MetaData,
+    Numeric,
+    SmallInteger,
+    String,
+    Text,
+    false,
+    func,
+    true,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+from feedback_insights.vocabulary import (
+    Channel,
+    Role,
+    Sentiment,
+    Status,
+    TopicSource,
+    Urgency,
+)
+
+# Fixed constraint names: a later migration that drops or changes a constraint has
+# to know its name, and MySQL's generated names differ between versions.
+NAMING_CONVENTION = {
+    "ix": "ix_%(table_name)s_%(column_0_N_name)s",
+    "uq": "uq_%(table_name)s_%(column_0_N_name)s",
+    "ck": "ck_%(table_name)s_%(constraint_name)s",
+    "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
+    "pk": "pk_%(table_name)s",
+}
+
+# Stated per table, so the tables do not depend on the server's defaults (an RDS
+# parameter group may differ from the local container). utf8mb4: emoji and every
+# language fit; 0900_ai_ci: MySQL's current Unicode collation, case-insensitive.
+TABLE_ARGS = {
+    "mysql_engine": "InnoDB",
+    "mysql_charset": "utf8mb4",
+    "mysql_collate": "utf8mb4_0900_ai_ci",
+}
+
+
+def str_enum[E: StrEnum](enum: type[E], name: str) -> Enum:
+    # A VARCHAR with a CHECK constraint, not a native MySQL ENUM: adding a value to
+    # a native ENUM is an ALTER TABLE, and it sorts by position, not by name.
+    # values_callable stores the lowercase value ("app_review"), not the member
+    # name ("APP_REVIEW"), so the database holds what the CSV and the API use.
+    return Enum(
+        enum,
+        name=name,
+        native_enum=False,
+        create_constraint=True,
+        length=max(len(member.value) for member in enum),
+        values_callable=lambda members: [member.value for member in members],
+        validate_strings=True,
+    )
+
+
+class Base(DeclarativeBase):
+    metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
+
+class Topic(Base):
+    __tablename__ = "topic"
+    __table_args__ = TABLE_ARGS
+
+    # Small, fixed ids: the rows are written by the migration, not by the app.
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, autoincrement=False)
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    label: Mapped[str] = mapped_column(String(64))
+
+
+class Feedback(Base):
+    __tablename__ = "feedback"
+    __table_args__ = (
+        CheckConstraint("rating BETWEEN 1 AND 5", name="rating_range"),
+        CheckConstraint("sentiment_score BETWEEN -1 AND 1", name="sentiment_score_range"),
+        TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    # The id the item had in the source system. Optional, because not every
+    # company's export has one; MySQL allows any number of NULLs in a UNIQUE index.
+    external_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+    channel: Mapped[Channel] = mapped_column(str_enum(Channel, "channel"))
+    product: Mapped[str | None] = mapped_column(String(100))
+    language: Mapped[str] = mapped_column(String(8), server_default="en")
+    text: Mapped[str] = mapped_column(Text)
+    received_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    # Stars (1-5) from app reviews and surveys; NULL elsewhere.
+    rating: Mapped[int | None] = mapped_column(SmallInteger)
+
+    # The processing state; indexed because the worker and the dashboard look
+    # items up by it.
+    status: Mapped[Status] = mapped_column(
+        str_enum(Status, "status"), server_default=Status.NEW.value, index=True
+    )
+
+    # The AI's tags: NULL until the item is processed.
+    sentiment: Mapped[Sentiment | None] = mapped_column(str_enum(Sentiment, "sentiment"))
+    sentiment_score: Mapped[Decimal | None] = mapped_column(Numeric(4, 3))
+    urgency: Mapped[Urgency | None] = mapped_column(str_enum(Urgency, "urgency"))
+    summary: Mapped[str | None] = mapped_column(String(300))
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # Which model and which prompt produced the tags, so a reprocessing after a
+    # change can pick exactly the items tagged by the old version.
+    model_id: Mapped[str | None] = mapped_column(String(128))
+    prompt_version: Mapped[str | None] = mapped_column(String(32))
+    # Set when a person corrected the tags: the AI never overwrites them again.
+    human_reviewed: Mapped[bool] = mapped_column(server_default=false())
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+    topic_links: Mapped[list[FeedbackTopic]] = relationship(
+        back_populates="feedback", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+
+class FeedbackTopic(Base):
+    """One topic of one item, and who set it: the AI (with a confidence) or a person."""
+
+    __tablename__ = "feedback_topic"
+    __table_args__ = (
+        CheckConstraint("confidence BETWEEN 0 AND 1", name="confidence_range"),
+        TABLE_ARGS,
+    )
+
+    # The database deletes the links with the item, even if a delete bypasses the ORM.
+    feedback_id: Mapped[int] = mapped_column(
+        ForeignKey("feedback.id", ondelete="CASCADE"), primary_key=True
+    )
+    topic_id: Mapped[int] = mapped_column(ForeignKey("topic.id"), primary_key=True)
+    source: Mapped[TopicSource] = mapped_column(str_enum(TopicSource, "source"))
+    # NULL for a person's tag: a person does not give a confidence.
+    confidence: Mapped[Decimal | None] = mapped_column(Numeric(4, 3))
+
+    feedback: Mapped[Feedback] = relationship(back_populates="topic_links")
+    topic: Mapped[Topic] = relationship()
+
+
+class User(Base):
+    """A person who can log in. There is no public sign-up: admins create users."""
+
+    # USER is a MySQL keyword; app_user needs no quoting anywhere.
+    __tablename__ = "app_user"
+    __table_args__ = (
+        CheckConstraint("failed_logins >= 0", name="failed_logins_not_negative"),
+        TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    # A username, not an e-mail address: the app sends no e-mail, so an address
+    # would be personal data with no use. The collation is case-insensitive, so
+    # "Admin" and "admin" cannot both exist.
+    username: Mapped[str] = mapped_column(String(64), unique=True)
+    # The whole argon2id string: algorithm, parameters, salt and hash.
+    password_hash: Mapped[str] = mapped_column(String(255))
+    role: Mapped[Role] = mapped_column(str_enum(Role, "role"))
+    is_active: Mapped[bool] = mapped_column(server_default=true())
+    # Set when an admin chose the password: the user must replace it first.
+    must_change_password: Mapped[bool] = mapped_column(server_default=false())
+    # Failed logins in a row, and the lock they caused. In the database, not in
+    # memory: with several api copies an in-memory counter would protect nothing.
+    failed_logins: Mapped[int] = mapped_column(Integer, server_default="0")
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime)
+    password_changed_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class UserSession(Base):
+    """A logged-in browser. The session token is stored only as a hash: a leaked
+    table or backup gives no usable session."""
+
+    __tablename__ = "user_session"
+    __table_args__ = (TABLE_ARGS,)
+
+    # SHA-256 (hex) of the random token in the cookie.
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("app_user.id", ondelete="CASCADE"), index=True)
+    # The CSRF token the frontend sends in X-CSRF-Token. Stored as it is, unlike
+    # the session token: GET /api/auth/me must be able to hand it back to a
+    # reloaded page, and without the session cookie it is worth nothing.
+    csrf_token: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime)
+    # The absolute end; the idle timeout is counted from last_seen_at.
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    # Shown to the user and the admin later ("signed in from ..."); 45 fits IPv6.
+    ip: Mapped[str] = mapped_column(String(45))
+    user_agent: Mapped[str] = mapped_column(String(255))
+
+    user: Mapped[User] = relationship()
+
+
+class LoginFailure(Base):
+    """One failed login, by client IP: the per-IP limit counts these rows.
+
+    Not linked to a user: guesses at usernames that do not exist count as well.
+    """
+
+    __tablename__ = "login_failure"
+    __table_args__ = (Index(None, "ip", "created_at"), TABLE_ARGS)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    ip: Mapped[str] = mapped_column(String(45))
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+```
+
+`apps/api/src/feedback_insights/migrations/versions/0002_users_and_sessions.py`:
+
+```python
+"""Users, sessions and failed logins.
+
+Revision ID: 0002
+Revises: 0001
+Create Date: 2026-12-20
+
+Autogenerated from the models, then read and tidied by hand, as 0001:
+- the role CHECK gets its full name (ck_app_user_role): `op` does not apply our
+  naming convention, and CHECK names are schema-wide in MySQL;
+- the downgrade drops the tables only. The generated one dropped the user_id index
+  before its table, which MySQL refuses: the foreign key needs that index. A
+  table's indexes go with it anyway.
+"""
+
+from collections.abc import Sequence
+from typing import Any
+
+import sqlalchemy as sa
+from alembic import op
+
+revision: str = "0002"
+down_revision: str | None = "0001"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+TABLE_OPTIONS: dict[str, Any] = {
+    "mysql_engine": "InnoDB",
+    "mysql_charset": "utf8mb4",
+    "mysql_collate": "utf8mb4_0900_ai_ci",
+}
+
+
+def upgrade() -> None:
+    op.create_table(
+        "app_user",
+        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("username", sa.String(length=64), nullable=False),
+        sa.Column("password_hash", sa.String(length=255), nullable=False),
+        sa.Column(
+            "role",
+            sa.Enum(
+                "admin",
+                "analyst",
+                name=op.f("ck_app_user_role"),
+                native_enum=False,
+                create_constraint=True,
+                length=7,
+            ),
+            nullable=False,
+        ),
+        sa.Column("is_active", sa.Boolean(), server_default=sa.true(), nullable=False),
+        sa.Column("must_change_password", sa.Boolean(), server_default=sa.false(), nullable=False),
+        sa.Column("failed_logins", sa.Integer(), server_default="0", nullable=False),
+        sa.Column("locked_until", sa.DateTime(), nullable=True),
+        sa.Column("last_login_at", sa.DateTime(), nullable=True),
+        sa.Column(
+            "password_changed_at", sa.DateTime(), server_default=sa.func.now(), nullable=False
+        ),
+        sa.Column("created_at", sa.DateTime(), server_default=sa.func.now(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(), server_default=sa.func.now(), nullable=False),
+        sa.CheckConstraint(
+            "failed_logins >= 0", name=op.f("ck_app_user_failed_logins_not_negative")
+        ),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_app_user")),
+        sa.UniqueConstraint("username", name=op.f("uq_app_user_username")),
+        **TABLE_OPTIONS,
+    )
+
+    op.create_table(
+        "user_session",
+        sa.Column("id", sa.String(length=64), nullable=False),
+        sa.Column("user_id", sa.BigInteger(), nullable=False),
+        sa.Column("csrf_token", sa.String(length=64), nullable=False),
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.Column("last_seen_at", sa.DateTime(), nullable=False),
+        sa.Column("expires_at", sa.DateTime(), nullable=False),
+        sa.Column("ip", sa.String(length=45), nullable=False),
+        sa.Column("user_agent", sa.String(length=255), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["user_id"],
+            ["app_user.id"],
+            name=op.f("fk_user_session_user_id_app_user"),
+            ondelete="CASCADE",
+        ),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_user_session")),
+        **TABLE_OPTIONS,
+    )
+    op.create_index(op.f("ix_user_session_user_id"), "user_session", ["user_id"])
+    op.create_index(op.f("ix_user_session_expires_at"), "user_session", ["expires_at"])
+
+    op.create_table(
+        "login_failure",
+        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("ip", sa.String(length=45), nullable=False),
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_login_failure")),
+        **TABLE_OPTIONS,
+    )
+    op.create_index(op.f("ix_login_failure_ip_created_at"), "login_failure", ["ip", "created_at"])
+
+
+def downgrade() -> None:
+    op.drop_table("login_failure")
+    op.drop_table("user_session")
+    op.drop_table("app_user")
+```

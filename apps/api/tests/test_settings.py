@@ -76,3 +76,17 @@ def test_invalid_configuration_exits_with_readable_json(
     assert "s3cr3t-value" not in err
     report = json.loads(err)
     assert {p["variable"] for p in report["errors"]} == {"DB_HOST", "DB_PORT"}
+
+
+def test_session_cookie_is_secure_unless_turned_off(make_settings: Callable[..., Settings]) -> None:
+    # Secure by default: forgetting the variable on the platform must not send the
+    # session cookie over plain http.
+    assert make_settings().cookie_secure is True
+    assert make_settings(COOKIE_SECURE="false").cookie_secure is False
+
+
+def test_session_lifetimes(make_settings: Callable[..., Settings]) -> None:
+    settings = make_settings()
+    assert (settings.session_idle_minutes, settings.session_max_hours) == (120, 12)
+    with pytest.raises(ValidationError):
+        make_settings(SESSION_IDLE_MINUTES="1")  # below 5 minutes

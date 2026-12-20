@@ -4,6 +4,7 @@
 #   cp .env.example .env    # then change the passwords
 #   docker compose up --build   # migrate runs once, then the api starts
 #   curl localhost:8080/readyz
+#   docker compose run --rm migrate create-admin --username admin   # the first admin
 
 services:
   mysql:
@@ -66,6 +67,9 @@ services:
       DB_USER: ${DB_USER:?set it in .env}
       DB_PASSWORD: ${DB_PASSWORD:?set it in .env}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # Locally the API is plain http on localhost, where a Secure cookie would
+      # never be sent back. Only here; the app's default is true.
+      COOKIE_SECURE: "false"
     ports:
       - "127.0.0.1:8080:8080"
     # The same limits as on the platform: read-only root, only /tmp writable,
