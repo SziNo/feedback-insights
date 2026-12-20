@@ -709,7 +709,7 @@ reordered.
 <summary>Answer</summary>
 
 With Amazon Nova Lite about $0.04 per 1,000 items before the paid runs, estimated from the requests the code would
-send, calibrated on the first paid run: about 1,730 input tokens per call of 10 items (485 of them a measured
+send, calibrated on the first paid run: about 1,970 input tokens per call of 10 items (485 of them a measured
 per-call extra of Nova's) and 80 output tokens per item, at $0.078 and $0.312 per million tokens. Those prices are the EU rates of a
 third-party tracker, because AWS's pricing page cannot be read by a program; they are the higher of the figures found,
 so the estimate errs on the expensive side. About 60 % of the cost is output, which is why the summary is short. The
@@ -745,5 +745,19 @@ to five times, then the dead-letter queue and the drain mark it `failed`, with a
 worth of one item. The loss is that the complaint is not in the reports until a person tags it (A7). It would not be
 acceptable if one text broke the whole answer (`cut_off`, `no_tool`, `bad_shape`), because then its nine neighbours
 fail with it; the error kind in the log tells which case it is.
+
+</details>
+
+### 9. The prompt was changed after looking at the dev results. Why are the test numbers still honest, and what would have made them dishonest?
+
+<details>
+<summary>Answer</summary>
+
+The change was made only with `dev` numbers, and `test` is a fixed, disjoint half that is run once, after the change;
+nobody looks at it before. The change itself is general: a definition of each urgency level and of `quality`, not
+rules about particular texts, and no few-shot examples taken from the sample. It would be dishonest to run `test`,
+change the prompt and run `test` again (then `test` becomes a second dev set), or to write rules that match the texts
+that were missed on `dev`. A small gap remains: the same generator wrote both halves, so a prompt that fits its style
+fits both; the notes say the numbers measure agreement with the generator's intent, not absolute truth.
 
 </details>

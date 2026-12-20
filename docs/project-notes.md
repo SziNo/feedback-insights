@@ -8317,7 +8317,8 @@ budget, a guarded eval for paid runs, and a readiness signal for a provider that
   from Python docstrings are dropped too: tokens that tell the model nothing. Tests check that the enums are exactly
   the vocabulary's and that every dropped bound is in the prompt. **Rejected:** a separate, stricter schema for Claude
   (two schemas to keep in step for no gain: the answer is checked the same way). The first version (`bedrock-1`) had
-  the full Pydantic schema and was never used to tag anything; this one is `bedrock-2`.
+  the full Pydantic schema and was never used to tag anything; `bedrock-2` has the portable schema, and `bedrock-3`
+  (below, after the dev runs) the same schema with sharper definitions.
 - **The answer is still checked with `parse_batch`:** a schema given to a model is a request, not a guarantee. One bad
   entry fails one item.
 - **A cut-off answer (`stopReason` `max_tokens`) fails every item,** even entries that look whole: a cut tool call is
@@ -8426,9 +8427,11 @@ five times, then the dead-letter queue and the drain mark it `failed`. This is a
   the output guess went from 90 to **80 per item** (76 measured, rounded up). One run cannot tell whether the 485 are a
   hidden tool prompt, as with Claude (588 tokens), or the JSON schema tokenizing more densely than four characters per
   token; at the batch size used (10) both give the same number, so the simpler per-call constant was chosen. The
-  estimate of that same sample is now 8,651 input tokens; a test holds it within 5 % of the measured 8,648.
-- **Per 1,000 items with Nova Lite:** about 173,000 input and 80,000 output tokens, **about $0.039** (Haiku 4.5 would
-  be about $0.70). Cheaper output than expected nearly cancels the larger input.
+  estimate of that same sample is now 8,651 input tokens; a test holds it within 5 % of the measured 8,648 (plus what
+  the prompt grew since). **Checked on `dev` 500:** estimate 86,494 input tokens, measured 86,244 (0.3 % off).
+- **Per 1,000 items with Nova Lite:** about 173,000 input and 80,000 output tokens with `bedrock-2`, **about $0.039**
+  (measured: $0.0186 for 500); `bedrock-3`'s longer prompt adds about 240 input tokens per call, about $0.040 (Haiku
+  4.5 would be about $0.70).
 
 **The eval for paid runs (Szino's requests)**
 
@@ -8512,6 +8515,51 @@ ones Szino reported; the full report was not pasted.
   If `dev` 500 shows the same, it is a target of the prompt change (the description of `app_website` is likely too
   wide: "the shop's app or website, logging in, checkout" may pull in payment and delivery-tracking texts).
 
+**Dev, 500 items (`--split dev --sample 500 --seed 1`, prompt `bedrock-2`): the baseline.** From Szino's full log.
+
+- **The answers:** 50 of 50 calls ended with `tool_use`, `textBlocks` 0 in every call: Nova wrote nothing besides the
+  tool call, so the stop sequence Nova's guide suggests is not needed. Latency about 3.3–3.6 s per call.
+- **Tokens and cost:** 86,244 input, 37,953 output; **$0.0186** (the estimate said 86,494 / 40,000 / $0.0192).
+- **Errors:** 1 of 500, `missing_item` on a `normal` item (`OH-001891`): the model left one entry out of a batch of
+  ten. In the worker that item would simply be retried on the next delivery.
+- **Injection: 6 of 6 tagged, none failed.** Topics F1 0.923, sentiment 0.833, urgency 0.667 on these six. So the
+  failure in the 50-item run was not a reliable effect of the injected text.
+- **Topics:** micro F1 0.885 (precision 0.856, recall 0.915), macro F1 0.889. Weakest: `quality` precision **0.695**
+  (recall 0.927: it is added too often), `customer_service` precision 0.786. `app_website` 0.85 / 0.81: the 50-item
+  run's 0.615 was a small-sample effect, no longer a target.
+- **Sentiment:** accuracy 0.898. Mostly negative read as neutral (27 of 270) and neutral as positive (19 of 93).
+  `mismatch` (irony) items: **0.417** (12 items).
+- **Urgency:** accuracy **0.818**. True `high`: **22 of 56** found, 32 became `medium`, 2 `low`. Also 31 `low` items
+  became `medium`, and 21 `medium` became `low`.
+- **One log line names the credential source** (botocore: "Found credentials in shared credentials file"): no secret,
+  only where they came from. It comes from botocore's own info logging; on the platform it would say Pod Identity.
+  Left as is, noted for the platform phase (botocore's logger could be set to warning).
+
+**The prompt change, `bedrock-3` (Szino's targets).** Szino's rule: general definitions, not rules fitted to dev
+items. Claude wrote them from Szino's list and the meaning of the labels, without reading the dev texts or the
+generator's urgency rules. (Claude had looked at one injection text of the 50-item sample, for the error analysis
+above; nothing in the change is about it.)
+
+- **Urgency, the main target:** urgency is now "how soon the shop must act", decided in order: high first, then low,
+  else medium. **High** has a definition with examples by class: money taken wrongly (charged twice, without an
+  order, a refund due but not paid); a product that arrived damaged, does not work at all or never arrived; possible
+  danger (overheating, smoke, sparks, a swollen battery); a threat of legal steps, a chargeback or a consumer
+  authority; a locked-out account. "One such fact is enough, even if the tone is calm": the measured misses were high
+  items read as medium, which suggests the model went by tone. **Low** is "nothing needs fixing" (praise, thanks, a
+  neutral remark, a suggestion or a question without a problem); **medium** is every other problem the customer can
+  live with for now.
+- **Quality, the second target:** the code now means the product itself (how it is made, faults, defects, breaking,
+  performing worse than promised), and says when it is not quality: a complaint only about the parcel, the battery
+  alone, setup and use, the price or the service, and "not just because the customer is unhappy".
+- **For all topics, one sentence:** choose a topic only for what the customer actually talks about, not for what it
+  might lead to, and prefer the most specific code.
+- **Irony, one sentence:** "when praising words wrap a bad experience (irony, sarcasm), the experience decides" (it
+  replaces the earlier example sentence).
+- **Unchanged:** the tool schema, the injection paragraph, the other topic codes. The prompt grew from 2,228 to 3,197
+  characters (about 240 input tokens per call).
+- **Rejected:** few-shot examples in the prompt (they would come from this sample, which is exactly the fit Szino
+  ruled out, and cost input tokens on every call); a rule per misread item.
+
 PAID_RUNS_PLACEHOLDER
 
 ### The code, with its comments
@@ -8576,7 +8624,7 @@ logger = logging.getLogger("ai")
 # Raise whenever SYSTEM_PROMPT or the tool changes: every tag records it, so a
 # reprocessing (A7) can find the items an older prompt tagged. A test pins the
 # hash of the prompt and the tool to this version.
-PROMPT_VERSION = "bedrock-2"
+PROMPT_VERSION = "bedrock-3"
 TOOL_NAME = "record_tags"
 
 SYSTEM_PROMPT = """\
@@ -8596,15 +8644,24 @@ Answer only by calling the record_tags tool once, with exactly one entry for eve
 item, using each item's id unchanged.
 
 For each item:
-- sentiment: positive, neutral or negative, by what the customer means. Read \
-irony and sarcasm by their meaning ("Great, just great. Third week waiting." is \
-negative).
+- sentiment: positive, neutral or negative, by what the customer means; when \
+praising words wrap a bad experience (irony, sarcasm), the experience decides.
 - sentiment_score: from -1 (very negative) to 1 (very positive); 0 is neutral.
-- urgency: high when the customer lost money, may be unsafe, or cannot use what \
-they paid for (charged twice, arrived broken, overheating, a parcel that never \
-arrived); medium for any other problem; low when there is nothing to fix.
+- urgency: how soon the shop must act. Decide high first, then low, else medium.
+  - high: the customer is harmed now or the shop is at risk, for example: money \
+taken wrongly (charged twice, charged without an order, a refund that is due but \
+not paid); a product that arrived damaged, does not work at all or never arrived; anything that \
+may be unsafe (overheating, smoke, sparks, a swollen battery); a threat of legal \
+steps, a chargeback or going to a consumer authority; the customer locked out of \
+their account. One such fact is enough, even if the tone is calm.
+  - low: nothing needs fixing: praise, thanks, a neutral remark, a suggestion or \
+a question that does not report a problem.
+  - medium: every other problem: something late, slow, annoying, confusing or \
+partly working, that the customer can still live with for now.
 - topics: zero to three of the topic codes below that the text is about, each with \
-a confidence from 0 to 1. No topic when the text is about none of them.
+a confidence from 0 to 1. Choose a topic only for what the customer actually \
+talks about, not for what it might lead to, and prefer the most specific code. \
+No topic when the text is about none of them.
 - summary: one short English sentence, at most 20 words, in your own words, about \
 what the customer reports. Do not quote the text. Never include names, e-mail \
 addresses, phone numbers, order numbers or other personal data.
@@ -8612,7 +8669,10 @@ addresses, phone numbers, order numbers or other personal data.
 Topic codes:
 - delivery: shipping, couriers, tracking, late or lost parcels
 - price: prices, discounts, value for money, fees
-- quality: how well the product is made or works, faults, damage
+- quality: the product itself: how well it is made, faults, defects, breaking, \
+performing worse than promised. Not for a complaint only about the parcel or the \
+courier (delivery), the battery alone (battery), being hard to set up or use \
+(usability), the price, or the service; not just because the customer is unhappy
 - battery: battery life, charging
 - customer_service: support agents, waiting for a reply, how the customer was treated
 - returns: returning a product, refunds

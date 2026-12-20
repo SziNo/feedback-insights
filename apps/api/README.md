@@ -250,8 +250,8 @@ AI_PROVIDER=bedrock AWS_REGION=eu-west-1 uv run feedback-insights eval --split d
 # then the same with --yes to really call Bedrock
 ```
 
-With Nova Lite the estimate is about $0.04 per 1,000 items (about 1,730 input and 800 output tokens per call of 10
-items, calibrated on the first paid run; at $0.078 and $0.312 per million); with Haiku 4.5 about $0.70. The prices are not from an official page (AWS's
+With Nova Lite the estimate is about $0.04 per 1,000 items (about 1,970 input and 800 output tokens per call of 10
+items, calibrated on the paid runs; at $0.078 and $0.312 per million); with Haiku 4.5 about $0.70. The prices are not from an official page (AWS's
 pricing page cannot be read by a program), so the real cost is checked in Cost Explorer.
 
 ## The worker

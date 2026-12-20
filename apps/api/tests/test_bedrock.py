@@ -40,7 +40,7 @@ MODEL = "eu.amazon.nova-lite-v1:0"
 
 # The hash of the prompt and the tool of PROMPT_VERSION. When this test fails,
 # the prompt changed: raise PROMPT_VERSION and update both values together.
-PINNED = ("bedrock-2", "b8016147709c099d2123c6a8222696a1ea212c7c82e6868cde34951c6c1fc623")
+PINNED = ("bedrock-3", "9355bd9673db0c1fdb119e3e68dbc6f584f3bbc17cc2d8ec05f50020575d8b11")
 
 
 @pytest.fixture(autouse=True)

@@ -414,5 +414,10 @@ bad_sort` for relevance without a search.
   known (the only injection item of the sample), its kind is not.
 - **Szino's pasted message held only the key numbers, not the full report;** the notes say so instead of filling in the
   rest.
+- **The prompt change (`bedrock-3`) was written from Szino's targets and the meaning of the labels,** not from the
+  missed dev items or the generator's rules; Claude did read one injection text earlier for the error analysis. The
+  estimate test had to learn that the prompt grows: it now adds the prompt's growth since the measured run.
+- **Read Szino's dev 500 log from `/tmp/dev500.log`** (eval output, no credentials); one botocore line in it names
+  the credential source (a file path, no secret), noted for the platform phase.
 - The compose run used `.env.example` under a separate project name (`fi-a6check`), taken down with its volume
   afterwards; it rebuilt the local image tags from this branch.

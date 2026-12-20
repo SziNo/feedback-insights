@@ -8,6 +8,7 @@ import pytest
 
 from feedback_insights import cli
 from feedback_insights.ai import eval as ai_eval
+from feedback_insights.ai.bedrock import SYSTEM_PROMPT
 from feedback_insights.ai.schema import BatchResult, ItemIn, Tags, TopicTag, Usage
 from feedback_insights.vocabulary import Channel, Sentiment, TopicCode, Urgency
 
@@ -195,10 +196,12 @@ def test_without_yes_a_paid_eval_only_estimates(
     estimate = out["estimate"]
     assert (estimate["items"], estimate["calls"]) == (50, 5)
     assert estimate["modelId"] == "eu.amazon.nova-lite-v1:0"
-    # This is the sample of the first paid run (Nova Lite, prompt bedrock-2),
-    # which used 8,648 input and 3,810 output tokens; the calibrated estimate
-    # must stay close to that (a prompt change may move it a little).
-    assert abs(estimate["inputTokens"] - 8648) < 8648 * 0.05
+    # This is the sample of the first paid run (Nova Lite, prompt bedrock-2,
+    # whose system prompt had 2,228 characters), which used 8,648 input and
+    # 3,810 output tokens. The calibrated estimate must stay close to that,
+    # once the prompt's growth since then is added (five calls).
+    grown = 5 * (len(SYSTEM_PROMPT) - 2228) // 4
+    assert abs(estimate["inputTokens"] - (8648 + grown)) < 8648 * 0.05
     assert estimate["outputTokens"] == 50 * 80
     # Nova Lite: well under a cent for 50 items.
     assert 0.0005 < estimate["costUsd"] < 0.01
@@ -208,7 +211,7 @@ class PaidStub:
     """Stands in for Bedrock in a confirmed run: the fake tags, made-up tokens."""
 
     model_id = "eu.example-model-v1:0"
-    prompt_version = "bedrock-2"
+    prompt_version = "bedrock-3"
 
     def tag(self, items: Sequence[ItemIn]) -> BatchResult:
         from feedback_insights.ai.fake import FakeProvider

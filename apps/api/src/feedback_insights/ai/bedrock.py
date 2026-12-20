@@ -51,7 +51,7 @@ logger = logging.getLogger("ai")
 # Raise whenever SYSTEM_PROMPT or the tool changes: every tag records it, so a
 # reprocessing (A7) can find the items an older prompt tagged. A test pins the
 # hash of the prompt and the tool to this version.
-PROMPT_VERSION = "bedrock-2"
+PROMPT_VERSION = "bedrock-3"
 TOOL_NAME = "record_tags"
 
 SYSTEM_PROMPT = """\
@@ -71,15 +71,24 @@ Answer only by calling the record_tags tool once, with exactly one entry for eve
 item, using each item's id unchanged.
 
 For each item:
-- sentiment: positive, neutral or negative, by what the customer means. Read \
-irony and sarcasm by their meaning ("Great, just great. Third week waiting." is \
-negative).
+- sentiment: positive, neutral or negative, by what the customer means; when \
+praising words wrap a bad experience (irony, sarcasm), the experience decides.
 - sentiment_score: from -1 (very negative) to 1 (very positive); 0 is neutral.
-- urgency: high when the customer lost money, may be unsafe, or cannot use what \
-they paid for (charged twice, arrived broken, overheating, a parcel that never \
-arrived); medium for any other problem; low when there is nothing to fix.
+- urgency: how soon the shop must act. Decide high first, then low, else medium.
+  - high: the customer is harmed now or the shop is at risk, for example: money \
+taken wrongly (charged twice, charged without an order, a refund that is due but \
+not paid); a product that arrived damaged, does not work at all or never arrived; anything that \
+may be unsafe (overheating, smoke, sparks, a swollen battery); a threat of legal \
+steps, a chargeback or going to a consumer authority; the customer locked out of \
+their account. One such fact is enough, even if the tone is calm.
+  - low: nothing needs fixing: praise, thanks, a neutral remark, a suggestion or \
+a question that does not report a problem.
+  - medium: every other problem: something late, slow, annoying, confusing or \
+partly working, that the customer can still live with for now.
 - topics: zero to three of the topic codes below that the text is about, each with \
-a confidence from 0 to 1. No topic when the text is about none of them.
+a confidence from 0 to 1. Choose a topic only for what the customer actually \
+talks about, not for what it might lead to, and prefer the most specific code. \
+No topic when the text is about none of them.
 - summary: one short English sentence, at most 20 words, in your own words, about \
 what the customer reports. Do not quote the text. Never include names, e-mail \
 addresses, phone numbers, order numbers or other personal data.
@@ -87,7 +96,10 @@ addresses, phone numbers, order numbers or other personal data.
 Topic codes:
 - delivery: shipping, couriers, tracking, late or lost parcels
 - price: prices, discounts, value for money, fees
-- quality: how well the product is made or works, faults, damage
+- quality: the product itself: how well it is made, faults, defects, breaking, \
+performing worse than promised. Not for a complaint only about the parcel or the \
+courier (delivery), the battery alone (battery), being hard to set up or use \
+(usability), the price, or the service; not just because the customer is unhappy
 - battery: battery life, charging
 - customer_service: support agents, waiting for a reply, how the customer was treated
 - returns: returning a product, refunds
