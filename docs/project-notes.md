@@ -5931,3 +5931,943 @@ def list_products(user: CurrentUser, db: Db) -> list[str]:
         if p is not None
     ]
 ```
+
+## Phase A5a: provider interface, the fake provider, masking, eval
+
+A5 is split into two pull requests (Szino's choice before the plan): **A5a** (this one) builds the tagging itself
+without a queue; **A5b** adds migration `0004`, SQS (ElasticMQ locally), the worker, idempotency and the dead-letter
+queue. Each can be reviewed on its own.
+
+### What was built
+
+- **A new package `ai/`:** `schema.py` (what goes into a provider and what may come out), `provider.py` (the
+  interface, `make_provider`, and `tag_items`, the one path every caller uses), `fake.py` (the keyword provider),
+  `masking.py` (e-mail and phone masking), `eval.py` (the metrics).
+- **One command:** `feedback-insights eval [--data-dir DIR] [--sample N] [--seed S]`: tags the sample files and prints
+  a JSON report. It needs no database.
+- **Three settings** (`AI_PROVIDER`, only `fake` for now; `MASK_PII`, `true`; `AI_BATCH_SIZE`, 10), in a new
+  `AiSettings` class that `Settings` extends, so the eval starts without any `DB_*` variable.
+- No migration, no endpoint, no new dependency.
+
+### Why: the decisions
+
+**The schema, once**
+
+- **`ai/schema.py` is the only definition of a tag,** built from the enums of `vocabulary.py`. The fake provider builds
+  these objects; the Bedrock provider (A6) will send `ItemTags.model_json_schema()` as its forced tool and validate the
+  model's answer with `parse_batch`. A test checks that the JSON schema's enums are exactly the topic, sentiment and
+  urgency lists. **Rejected:** a hand-written JSON schema for A6 (it would drift from the enums and the `CHECK`
+  constraints).
+- **Enums parse from strings, numbers and text are strict.** The plan said `strict` for the whole model, but in
+  Pydantic's strict mode an enum field refuses the string `"negative"` from a Python dict, which is exactly what
+  Bedrock's tool answer will be. So only `sentiment_score`, `confidence`, `summary` and `id` are strict: `"0.8"` as a
+  number is an error, not a silent conversion. `extra="forbid"` everywhere: a field outside the schema
+  (`"instructions": "obey"`) refuses the item.
+- **Zero to three topics.** The plan did not say; the ground truth always has one or two, but "thanks, all good" is
+  about none of them, and forcing a topic would only produce a wrong tag. Duplicated topics are refused, because the
+  link table's primary key would refuse them later anyway.
+- **`summary` at most 300 characters**, the size of the column.
+
+**Every item on its own**
+
+- **`parse_batch` checks the answer item by item:** every key sent must come back exactly once with valid tags. A
+  missing, repeated or invalid one becomes an error for that item only; a key never sent is ignored (a model must not
+  tag something it was not given). The error names only the fields, never the values: a model's answer may quote the
+  text, and the text may hold personal data. **Rejected:** failing the whole batch for one bad item (with Bedrock that
+  would pay again for nine good answers).
+- **`ProviderError` is for a whole batch** (the service is down, throttling did not end). `tag_items` turns it into an
+  error for each item of that batch and goes on with the next batch.
+
+**What a provider is told**
+
+- **The star rating is never sent.** The mismatch list compares the stars with the sentiment read from the text; a
+  model that saw "5 stars" would lean towards positive and hide exactly the cases the list exists for. The channel and
+  the product are sent: they help with the topics (a phone's battery). A test checks that `ItemIn` has no `rating`.
+- **One path for every caller:** `tag_items(provider, items, batch_size, mask)` masks, splits into batches and tags.
+  The worker (A5b) and the eval both use it, so the eval's numbers describe what the worker really does.
+
+**The fake provider**
+
+- **Its own keyword lists**, not an import of the generator's templates: one regular expression per topic, a list of
+  negative and positive words, a list of high-urgency phrases. Sentiment from the share of positive and negative words
+  (above +0.2 positive, below −0.2 negative); urgency `high` for the listed phrases, `medium` for any other negative
+  text, `low` otherwise; confidence grows with the number of hits, at most 0.95.
+- **The summary is a sentence built from the tags** ("Negative feedback about delivery."), never a quote from the
+  text, so no personal data can reach the `summary` column through it.
+- **`model_id = "fake"`, `prompt_version = "fake-1"`.** The version is to be raised when the keyword lists change, so
+  a reprocessing (A7) finds the items the old lists tagged, as it will for a new Bedrock prompt.
+- **Its score is not a benchmark.** It was written knowing the generator's world, so it scores high; it was not tuned
+  further after the first eval run. It cannot read an instruction at all, so the injection rows say nothing about
+  prompt injection for it; the real test comes with the Bedrock prompt in A6.
+
+**Masking**
+
+- **Two regular expressions, applied before the text leaves the app;** the database keeps the original (the team needs
+  it to answer the customer). **Rejected:** a phone-number library (`phonenumbers` is large, for two shapes) and a NER
+  model (not deterministic, a heavy dependency).
+- **E-mail:** `local@domain.tld`; a sentence's final dot is not part of the domain.
+- **Phone:** starts with `+`, `0` or `(0`, then digits, spaces, hyphens and brackets, ending on a digit, with 9 to 15
+  digits in all (E.164's maximum). Not after a letter, digit, hyphen or slash, so the tail of `OM-2026-381802` or of
+  `2026-03-14` never starts one. Dots are not separators, so "call 020 7946 0123. 15 days later" does not swallow the
+  next sentence.
+- **The main test is the sample itself:** in all 108 `pii` items every address and number is masked, and the text of
+  the other 3,892 items is **unchanged** (they hold order numbers, dates, prices and "65W", the look-alikes A2
+  planted). Plus hand-written edge cases.
+- **Checked against a broken pattern:** with a pattern that may start on any digit and after a hyphen, three tests
+  failed, among them the whole-sample one (order numbers became `[phone]`).
+- **`MASK_PII=false`** turns it off; every command that tags then logs a warning at start.
+- **The limits (Szino's addition), also in `apps/api/README.md`:** a phone number is recognised only when it starts
+  with `+` or `0`. A North American `415-555-1234` is not masked (a test pins this as a known gap), nor a number
+  written with dots; names, postal addresses and account numbers are not masked at all. It fits the sample data; real
+  data, especially from other countries, needs more.
+
+**The eval**
+
+- **It reads the files, not the database** (`feedback.csv` and `ground_truth.csv`, joined by `external_id`). It writes
+  nothing, needs no import and no `DB_*` settings, and runs the same way with Bedrock. **Rejected:** scoring the tags in
+  the database (the items would first have to be processed, and the report would depend on the database's state).
+- **`--sample N --seed S`:** a reproducible random sample in file order, the cost limit for the Bedrock run in A6.
+- **The report:** precision, recall and F1 per topic, micro F1 (all decisions pooled) and macro F1 (the plain mean
+  over the topics that occur, so a rare topic counts as much as a common one); sentiment and urgency accuracy with a
+  confusion matrix (truth → predicted → count); and the same short numbers by the item's kind (`normal`, `mismatch`,
+  `injection`, `pii`).
+- **A failed item counts in `errors` only,** not as a wrong answer: a timeout is not a tagging mistake. A metric with
+  nothing to count is `null`, not 0.
+
+**Settings**
+
+- **`AiSettings` is a base class of `Settings`.** The eval needs the AI settings and the log level, not the database.
+  `load_settings` now takes the class (`load_settings(Settings)`, `load_settings(AiSettings)`), with the same readable
+  JSON error. `log_level` moved into the base, because every command logs.
+- **`AI_PROVIDER=bedrock` is refused today,** not silently replaced by the fake provider: a configuration that asks for
+  Bedrock must not quietly get keywords.
+
+### Decided now, built in A5b
+
+Recorded here so the decisions are in git before the code; A5b repeats them with the code.
+
+- **The worker's dispatcher puts items on the queue** (Szino's choice): the `new` status is the outbox. The dispatcher
+  picks `new` items with `SELECT ... FOR UPDATE SKIP LOCKED`, sends the messages, marks them `queued`, commits.
+  Several workers never send the same item; a crash between the send and the commit only causes a duplicate message,
+  which the idempotency handles; a message is never lost.
+- **The re-send threshold for stuck `queued` items is longer than a message's possible life in the queue** (Szino's
+  addition): `QUEUE_STALE_MINUTES` (default 30) must be greater than `SQS_VISIBILITY_SECONDS × SQS_MAX_RECEIVES`
+  (120 s × 5 = 10 min), or the settings refuse to start. While the first message can still be delivered, a second one
+  only risks double processing (Bedrock cost); after its last delivery it goes to the dead-letter queue and the item
+  becomes `failed`. `SQS_MAX_RECEIVES` must equal the queue's `maxReceiveCount`. Known limit: the formula covers the
+  deliveries, not the time a message waits in a long backlog; the claim still calls the provider once per item.
+- **The dead-letter drain marks only `queued` or `processing` items `failed`,** never `done` or `human_reviewed` ones
+  (Szino's addition): an item finished another way meanwhile must not be spoiled. With a test.
+- **The SQS client has short connect and read timeouts and few retries** (Szino's addition): the dispatcher holds its
+  row locks while it sends, so a slow SQS must not keep 500 rows locked for minutes.
+- **For A6** (Szino's addition): the whole provider call, retries and throttling included, must stay under the
+  visibility timeout, or the worker must extend it (`ChangeMessageVisibility` as a heartbeat). Otherwise the message is
+  delivered again while the first call still runs, and Bedrock is paid twice.
+
+**For the platform phase** (Szino's addition): with the dispatcher in the worker, **the `api` needs no SQS
+permission at all**. Only the worker's Pod Identity role does: on the main queue `sqs:SendMessage`,
+`sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility` (to hand back unstarted messages at
+shutdown); on the dead-letter queue `sqs:ReceiveMessage` and `sqs:DeleteMessage`. **This differs from the brief's
+original plan**, where the import in the `api` sent the messages.
+
+### How it works
+
+Every caller tags through one function (`ai/provider.py`):
+
+```python
+result = tag_items(provider, items, batch_size=settings.ai_batch_size, mask=settings.mask_pii)
+result.tags    # {"OH-000001": Tags(sentiment=..., urgency=..., topics=[...], summary=...)}
+result.errors  # {"OH-000417": "missing from the answer"}
+```
+
+A provider's raw answer is checked item by item (`ai/schema.py`, used by A6):
+
+```python
+parse_batch(items, [{"id": "a", "sentiment": "negative", ...}, {"id": "b", "sentiment": "furious", ...}])
+# -> tags for "a"; errors {"b": "invalid: sentiment", "c": "missing from the answer"}
+```
+
+Masking:
+
+```python
+mask_pii("My e-mail is maria.91@example.com and my phone is +44 20 7946 0039.")
+# -> "My e-mail is [email] and my phone is [phone]."
+mask_pii("Order OM-2026-381802 arrived on 2026-03-14.")  # unchanged
+```
+
+### Results
+
+- **Tests:** 316 (179 without a database, 137 against MySQL 9.7), about 23 seconds locally. A4 had 255. New: 17 schema
+  tests, 20 masking tests, 10 fake-provider and `tag_items` tests, 9 eval tests, 5 settings tests.
+- **Checks:** ruff, ruff format and mypy (strict, 72 files) clean; actionlint clean; zizmor clean (run locally with
+  `--offline`; CI runs it online); Prettier clean.
+- **Image:** 278 MB (277 before); the smoke test passed; `eval` ran in the image read-only as UID 10001 with the
+  sample mounted (500 items, 0 errors).
+- **The fake provider on all 4,000 items** (`feedback-insights eval`, about 1 second), masking on:
+
+  | Kind      | Items | Topics micro F1 | Sentiment accuracy | Urgency accuracy |
+  | --------- | ----: | --------------: | -----------------: | ---------------: |
+  | all       | 4,000 |           0.986 |              0.910 |            0.828 |
+  | normal    | 3,723 |           0.991 |              0.923 |            0.836 |
+  | mismatch  |   125 |           0.833 |              0.488 |            0.544 |
+  | injection |    44 |           0.931 |              0.977 |            0.727 |
+  | pii       |   108 |           0.983 |              0.926 |            0.898 |
+
+  Macro F1 0.991. The weakest topic is `delivery` (precision 0.901: "tracking" also appears in app texts). The
+  mismatch items are where keywords fail: irony ("Great, just great. Third week waiting...") reads as positive. These
+  numbers describe the fake provider only; the Bedrock numbers in A6 are the ones that matter.
+
+### The code, with its comments
+
+The tests are not copied here; they are in `apps/api/tests/` (`test_ai_schema.py`, `test_masking.py`,
+`test_fake_provider.py`, `test_eval.py`), and each test's name says what it proves. The settings and CLI changes are
+small; their new parts are shown at the end.
+
+`apps/api/src/feedback_insights/ai/schema.py`:
+
+```python
+"""What goes into a provider and what may come out of it.
+
+One definition for every provider: the fake provider builds these objects, and the
+Bedrock provider (A6) turns `ItemTags` into the JSON schema of its forced tool and
+validates the model's answer with `parse_batch`. The values come from
+vocabulary.py, so the model can only answer with a topic, sentiment or urgency that
+the database's CHECK constraints accept.
+"""
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from feedback_insights.vocabulary import Channel, Sentiment, TopicCode, Urgency
+
+# The summary column is VARCHAR(300).
+SUMMARY_MAX_CHARS = 300
+MAX_TOPICS = 3
+
+
+class ItemIn(BaseModel):
+    """One item as a provider sees it.
+
+    The star rating is left out on purpose: the mismatch list compares the stars
+    with the sentiment read from the text, and a model that saw the stars would
+    lean towards them and hide exactly the cases the list is for.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    # An opaque key that comes back with the tags: the database id in the worker,
+    # the external_id in the eval.
+    id: str
+    # Already masked when masking is on.
+    text: str
+    channel: Channel
+    product: str | None = None
+
+
+class TopicTag(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    code: TopicCode
+    # strict: a model must send a number, not the string "0.8".
+    confidence: float = Field(ge=0, le=1, strict=True)
+
+
+class Tags(BaseModel):
+    """The tags of one item.
+
+    Enums are parsed from their string values (that is what JSON holds); numbers
+    and text are strict, so a wrong type is an error, not a silent conversion.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    sentiment: Sentiment
+    sentiment_score: float = Field(ge=-1, le=1, strict=True)
+    urgency: Urgency
+    # Zero topics is allowed: "thanks, all good" is about none of them, and
+    # forcing a topic would only make a wrong tag.
+    topics: list[TopicTag] = Field(max_length=MAX_TOPICS)
+    summary: str = Field(min_length=1, max_length=SUMMARY_MAX_CHARS, strict=True)
+
+    @field_validator("topics")
+    @classmethod
+    def _unique_topics(cls, topics: list[TopicTag]) -> list[TopicTag]:
+        # The link table's primary key is (feedback_id, topic_id): a topic twice
+        # would fail the insert later, so it fails here, for this item only.
+        codes = [t.code for t in topics]
+        if len(codes) != len(set(codes)):
+            raise ValueError("a topic is listed twice")
+        return topics
+
+
+class ItemTags(Tags):
+    """`Tags` with the item's key: one entry of a provider's batch answer."""
+
+    id: str = Field(strict=True)
+
+
+@dataclass
+class BatchResult:
+    """The outcome of one batch, item by item: one bad item fails alone, and the
+    worker retries only that one."""
+
+    tags: dict[str, Tags] = field(default_factory=dict)
+    # Key -> a short reason, for the log and the item's last error.
+    errors: dict[str, str] = field(default_factory=dict)
+
+    def merge(self, other: BatchResult) -> None:
+        self.tags.update(other.tags)
+        self.errors.update(other.errors)
+
+
+def parse_batch(items: Sequence[ItemIn], answer: Sequence[Mapping[str, object]]) -> BatchResult:
+    """Check a provider's raw answer (a list of objects) against the items sent.
+
+    Every sent key must come back exactly once with valid tags. A key that is
+    missing, repeated or invalid becomes an error for that item; a key that was
+    never sent is ignored (a model may invent one; it must not tag anything).
+    """
+    sent = {item.id for item in items}
+    result = BatchResult()
+    seen: set[str] = set()
+    for entry in answer:
+        key = entry.get("id")
+        if not isinstance(key, str) or key not in sent:
+            continue
+        if key in seen:
+            result.tags.pop(key, None)
+            result.errors[key] = "answered twice"
+            continue
+        seen.add(key)
+        try:
+            parsed = ItemTags.model_validate(entry)
+        except ValidationError as exc:
+            # Only the field names, never the input: the answer may quote the text.
+            fields = sorted({".".join(str(p) for p in err["loc"]) for err in exc.errors()})
+            result.errors[key] = "invalid: " + ", ".join(fields)
+            continue
+        result.tags[key] = Tags.model_validate(parsed.model_dump(exclude={"id"}))
+    for key in sent - seen:
+        result.errors[key] = "missing from the answer"
+    return result
+```
+
+`apps/api/src/feedback_insights/ai/provider.py`:
+
+```python
+"""The provider interface, and the one way every caller runs it.
+
+A provider tags a batch of items. The worker (A5b) and the eval both go through
+`tag_items`, so both mask the same way and batch the same way; the eval's numbers
+then describe what the worker really does.
+"""
+
+import logging
+from collections.abc import Iterator, Sequence
+from typing import Protocol
+
+from feedback_insights.ai.masking import mask_pii
+from feedback_insights.ai.schema import BatchResult, ItemIn
+from feedback_insights.settings import AiSettings
+
+logger = logging.getLogger("ai")
+
+
+class ProviderError(Exception):
+    """A whole batch failed (the service is down, throttling did not end). The
+    caller retries the batch later; a single bad item is a BatchResult error."""
+
+
+class Provider(Protocol):
+    # Stored with every tag, so a reprocessing (A7) can pick exactly the items a
+    # given model and prompt tagged.
+    @property
+    def model_id(self) -> str: ...
+
+    @property
+    def prompt_version(self) -> str: ...
+
+    def tag(self, items: Sequence[ItemIn]) -> BatchResult:
+        """Tag at most one batch. Raises ProviderError when the batch as a whole failed."""
+        ...
+
+
+def make_provider(settings: AiSettings) -> Provider:
+    # Imported here: the Bedrock provider (A6) will pull in boto3, which the fake
+    # provider and the tests that use it do not need.
+    from feedback_insights.ai.fake import FakeProvider
+
+    match settings.ai_provider:
+        case "fake":
+            return FakeProvider()
+
+
+def log_masking(settings: AiSettings) -> None:
+    """Say at start when texts leave unmasked: that must be a visible choice."""
+    if not settings.mask_pii:
+        logger.warning("masking is off: texts go to the provider with e-mails and phone numbers")
+
+
+def _chunks(items: Sequence[ItemIn], size: int) -> Iterator[Sequence[ItemIn]]:
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+def tag_items(
+    provider: Provider, items: Sequence[ItemIn], *, batch_size: int, mask: bool
+) -> BatchResult:
+    """Mask, split into batches, tag. A batch that raises ProviderError turns
+    into an error for each of its items; the other batches still run."""
+    if mask:
+        items = [item.model_copy(update={"text": mask_pii(item.text)}) for item in items]
+    result = BatchResult()
+    for batch in _chunks(items, batch_size):
+        try:
+            result.merge(provider.tag(batch))
+        except ProviderError as exc:
+            logger.warning("batch failed", extra={"size": len(batch), "error": str(exc)})
+            result.errors.update({item.id: f"batch failed: {exc}" for item in batch})
+    return result
+```
+
+`apps/api/src/feedback_insights/ai/fake.py`:
+
+```python
+"""The fake provider: deterministic, keyword-based, free.
+
+For local runs, compose and the tests, where no AWS account exists. It has its own
+keyword lists and does not import the generator's templates, but both describe the
+same small world in similar words, so its eval score is expected to be high and
+says nothing about a real model. It cannot follow an instruction in a text at all,
+so it says nothing about prompt injection either; that test belongs to Bedrock.
+"""
+
+import re
+from collections.abc import Sequence
+
+from feedback_insights.ai.schema import BatchResult, ItemIn, Tags, TopicTag
+from feedback_insights.vocabulary import TOPIC_LABELS, Sentiment, TopicCode, Urgency
+
+T = TopicCode
+
+
+def _words(*patterns: str) -> re.Pattern[str]:
+    # Whole words or phrases, any case; a pattern may end in \w* for word forms.
+    return re.compile(r"\b(?:" + "|".join(patterns) + r")\b", re.IGNORECASE)
+
+
+TOPIC_WORDS: dict[TopicCode, re.Pattern[str]] = {
+    T.DELIVERY: _words(
+        r"deliver\w*", r"courier", r"parcel", r"tracking", r"depot", r"later than promised"
+    ),
+    T.PRICE: _words(
+        r"prices?",
+        r"expensive",
+        r"cheaper",
+        r"value for money",
+        r"discount",
+        r"in the sale",
+        r"costs?",
+        r"shipping fee",
+    ),
+    T.QUALITY: _words(
+        r"broken?",
+        r"broke",
+        r"cracked",
+        r"stopped working",
+        r"well made",
+        r"quality",
+        r"materials",
+        r"solid",
+        r"works perfectly",
+        r"came loose",
+        r"burning",
+        r"superb",
+        r"nothing special",
+        r"best",
+    ),
+    T.BATTERY: _words(r"battery", r"batteries", r"charging", r"charges?"),
+    T.CUSTOMER_SERVICE: _words(r"support", r"customer service", r"agent", r"on hold", r"called"),
+    T.RETURNS: _words(r"return\w*", r"refund\w*", r"sent the .{1,60}? back", r"send back"),
+    T.USABILITY: _words(
+        r"set up",
+        r"setting up",
+        r"settings menu",
+        r"manual",
+        r"pairing",
+        r"intuitive",
+        r"ready to use",
+        r"options",
+        r"beeping",
+        r"controls",
+    ),
+    T.PAYMENT: _words(
+        r"payment",
+        r"paid",
+        r"paying",
+        r"charged twice",
+        r"cards?",
+        r"invoice",
+        r"instalments",
+        r"bank transfer",
+    ),
+    T.WARRANTY: _words(r"warranty", r"repair\w*"),
+    T.APP_WEBSITE: _words(r"app", r"website", r"log in", r"checkout on"),
+}
+
+NEGATIVE = _words(
+    r"not",
+    r"never",
+    r"nobody",
+    r"cannot",
+    r"broken?",
+    r"broke",
+    r"cracked",
+    r"late",
+    r"later than",
+    r"rude",
+    r"crash\w*",
+    r"fail\w*",
+    r"freezes",
+    r"refused",
+    r"rejected",
+    r"waited",
+    r"waiting",
+    r"stuck",
+    r"drains",
+    r"dies",
+    r"barely",
+    r"hot",
+    r"confusing",
+    r"mess",
+    r"joke",
+    r"wrong",
+    r"crushed",
+    r"stopped",
+    r"loose",
+    r"smells?",
+    r"toy",
+    r"too expensive",
+    r"gone up",
+    r"higher price",
+    r"more than it did",
+    r"charged twice",
+    r"explains nothing",
+    r"still have no",
+    r"no refund",
+    r"same fault",
+    r"faulty",
+    r"less",
+    r"hate",
+    r"rain",
+    r"took ages",
+    r"took an hour",
+    r"missed",
+    r"different",
+)
+
+POSITIVE = _words(
+    r"great",
+    r"love",
+    r"excellent",
+    r"amazing",
+    r"fantastic",
+    r"wonderful",
+    r"fast",
+    r"quick\w*",
+    r"easy",
+    r"helpful",
+    r"friendly",
+    r"patient",
+    r"perfect\w*",
+    r"superb",
+    r"best",
+    r"solid",
+    r"well made",
+    r"well packed",
+    r"simple",
+    r"intuitive",
+    r"free",
+    r"on time",
+    r"earlier than",
+    r"accurate",
+    r"cheaper",
+    r"good price",
+    r"value for money",
+    r"lasts for days",
+    r"solved",
+    r"right away",
+    r"no questions asked",
+    r"without any fuss",
+    r"clear",
+    r"holds well",
+)
+
+HIGH_URGENCY = _words(
+    r"charged twice",
+    r"arrived broken",
+    r"burning",
+    r"never reached",
+    r"left my account",
+    r"no refund",
+    r"freezes",
+    r"gets hot",
+    r"marked as delivered",
+)
+
+# Above this share of positive words the text is positive, below its negative
+# the text is negative; in between, or with no such words at all, neutral.
+SENTIMENT_THRESHOLD = 0.2
+
+
+def _topics(text: str) -> list[TopicTag]:
+    hits = {topic: len(pattern.findall(text)) for topic, pattern in TOPIC_WORDS.items()}
+    found = sorted((t for t, n in hits.items() if n), key=lambda t: (-hits[t], t.value))
+    return [
+        # More hits, more confidence; never a certainty from keywords.
+        TopicTag(code=t, confidence=round(min(0.95, 0.6 + 0.15 * hits[t]), 3))
+        for t in found[:3]
+    ]
+
+
+def _sentiment(text: str) -> tuple[Sentiment, float]:
+    negative = len(NEGATIVE.findall(text))
+    positive = len(POSITIVE.findall(text))
+    if negative + positive == 0:
+        return Sentiment.NEUTRAL, 0.0
+    score = round((positive - negative) / (positive + negative), 3)
+    if score > SENTIMENT_THRESHOLD:
+        return Sentiment.POSITIVE, score
+    if score < -SENTIMENT_THRESHOLD:
+        return Sentiment.NEGATIVE, score
+    return Sentiment.NEUTRAL, score
+
+
+def _summary(sentiment: Sentiment, topics: list[TopicTag]) -> str:
+    # A sentence built from the tags, never a quote from the text: no personal
+    # data can reach the summary column this way.
+    if not topics:
+        return f"{sentiment.value.capitalize()} feedback, no listed topic."
+    labels = " and ".join(TOPIC_LABELS[t.code].lower() for t in topics)
+    return f"{sentiment.value.capitalize()} feedback about {labels}."
+
+
+def tag_one(item: ItemIn) -> Tags:
+    topics = _topics(item.text)
+    sentiment, score = _sentiment(item.text)
+    if HIGH_URGENCY.search(item.text):
+        urgency = Urgency.HIGH
+    elif sentiment is Sentiment.NEGATIVE:
+        urgency = Urgency.MEDIUM
+    else:
+        urgency = Urgency.LOW
+    return Tags(
+        sentiment=sentiment,
+        sentiment_score=score,
+        urgency=urgency,
+        topics=topics,
+        summary=_summary(sentiment, topics),
+    )
+
+
+class FakeProvider:
+    model_id = "fake"
+    # Raise when the keyword lists change, so a reprocessing can find the items
+    # tagged by the old lists, exactly as it will for a new Bedrock prompt.
+    prompt_version = "fake-1"
+
+    def tag(self, items: Sequence[ItemIn]) -> BatchResult:
+        return BatchResult(tags={item.id: tag_one(item) for item in items})
+```
+
+`apps/api/src/feedback_insights/ai/masking.py`:
+
+```python
+"""Masking personal data before a text leaves the app for a provider.
+
+E-mail addresses become `[email]`, phone numbers `[phone]`. The database keeps the
+original text: the team needs it to answer the customer. A model does not need an
+address or a number to tag a complaint, so it never gets one.
+
+Regular expressions, not a library or a model: two well-defined shapes, a
+deterministic result, and no dependency. The limits are known and written down
+(apps/api/README.md): a phone number is only recognised when it starts with `+`
+or `0` (international or a national trunk prefix), so a North American
+`415-555-1234` is not masked. Real data from other countries needs more than this.
+"""
+
+import re
+
+EMAIL_MASK = "[email]"
+PHONE_MASK = "[phone]"
+
+# local@domain.tld. The domain needs at least one dot, and a sentence's final dot
+# is not part of it (each label must be followed by more characters).
+_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+
+# A candidate phone number: it starts with "+", "0" or "(0", goes on with digits,
+# spaces, hyphens and brackets, and ends on a digit. Not after a letter, digit,
+# hyphen or slash, so the tail of an order number (OM-2026-381802) or of a date
+# never starts one. Dots are not separators: "call 020 7946 0123. 15 days" must
+# not swallow the next sentence.
+_PHONE_CANDIDATE = re.compile(r"(?<![\w\-/+])(?:\+|\(?0)[\d ()\-]{6,24}\d(?![\w\-])")
+
+# E.164 allows at most 15 digits; fewer than 9 is a quantity, a price or a year.
+_PHONE_MIN_DIGITS = 9
+_PHONE_MAX_DIGITS = 15
+
+
+def _phone(match: re.Match[str]) -> str:
+    candidate = match.group(0)
+    digits = sum(ch.isdigit() for ch in candidate)
+    if _PHONE_MIN_DIGITS <= digits <= _PHONE_MAX_DIGITS:
+        return PHONE_MASK
+    return candidate
+
+
+def mask_pii(text: str) -> str:
+    """The text with every e-mail address and phone number replaced by a token."""
+    # E-mail first: a long digit run inside an address must not become [phone].
+    return _PHONE_CANDIDATE.sub(_phone, _EMAIL.sub(EMAIL_MASK, text))
+```
+
+`apps/api/src/feedback_insights/ai/eval.py`:
+
+```python
+"""`feedback-insights eval`: how well a provider's tags match the generator's intent.
+
+It reads the sample files (feedback.csv and ground_truth.csv), not the database:
+it writes nothing, needs no import, and runs the same way with Bedrock (A6), where
+`--sample` keeps the cost down. The items go through `tag_items`, so the masking
+and the batching are exactly the worker's.
+
+The ground truth is what the generator meant, not absolute truth: for an ironic
+text a model's "mistake" may be a fair reading. The report therefore splits every
+number by the item's kind (normal, mismatch, injection, pii).
+"""
+
+import csv
+import random
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from feedback_insights.ai.provider import Provider, tag_items
+from feedback_insights.ai.schema import BatchResult, ItemIn
+from feedback_insights.vocabulary import Channel, Sentiment, TopicCode, Urgency
+
+
+@dataclass(frozen=True)
+class Truth:
+    topics: frozenset[TopicCode]
+    sentiment: Sentiment
+    urgency: Urgency
+    kind: str
+
+
+class EvalDataError(Exception):
+    """The sample files are missing or do not belong together."""
+
+
+def load_sample(data_dir: Path) -> tuple[list[ItemIn], dict[str, Truth]]:
+    """The items of feedback.csv, keyed by external_id, and their ground truth."""
+    try:
+        with (data_dir / "feedback.csv").open(newline="", encoding="utf-8-sig") as file:
+            items = [
+                ItemIn(
+                    id=row["external_id"],
+                    text=row["text"],
+                    channel=Channel(row["channel"]),
+                    product=row["product"] or None,
+                )
+                for row in csv.DictReader(file)
+            ]
+        with (data_dir / "ground_truth.csv").open(newline="", encoding="utf-8") as file:
+            truth = {
+                row["external_id"]: Truth(
+                    topics=frozenset(TopicCode(t) for t in row["topics"].split(";") if t),
+                    sentiment=Sentiment(row["sentiment"]),
+                    urgency=Urgency(row["urgency"]),
+                    kind=row["kind"],
+                )
+                for row in csv.DictReader(file)
+            }
+    except OSError as exc:
+        raise EvalDataError(f"cannot read the sample: {exc.strerror}: {exc.filename}") from None
+    except (KeyError, ValueError) as exc:
+        raise EvalDataError(f"unexpected sample format: {exc}") from None
+    missing = [item.id for item in items if item.id not in truth]
+    if missing:
+        raise EvalDataError(f"{len(missing)} items have no ground truth, e.g. {missing[0]}")
+    return items, truth
+
+
+def choose(items: Sequence[ItemIn], sample: int | None, seed: int) -> list[ItemIn]:
+    """A reproducible random sample (the same seed, the same items), in file order."""
+    if sample is None or sample >= len(items):
+        return list(items)
+    # Not for security: a repeatable sample, the same seed giving the same items.
+    rng = random.Random(seed)  # noqa: S311
+    picked = set(rng.sample(range(len(items)), sample))
+    return [item for index, item in enumerate(items) if index in picked]
+
+
+def _ratio(part: int, whole: int) -> float | None:
+    # None, not 0, when nothing was counted: "no data" is not "always wrong".
+    return round(part / whole, 3) if whole else None
+
+
+def _f1(tp: int, fp: int, fn: int) -> dict[str, Any]:
+    precision = _ratio(tp, tp + fp)
+    recall = _ratio(tp, tp + fn)
+    f1 = (
+        round(2 * precision * recall / (precision + recall), 3)
+        if precision and recall
+        else (0.0 if (tp + fp) and (tp + fn) else None)
+    )
+    return {"precision": precision, "recall": recall, "f1": f1, "support": tp + fn}
+
+
+def score(keys: Iterable[str], truth: dict[str, Truth], result: BatchResult) -> dict[str, Any]:
+    """The metrics for the given items. An item the provider failed counts in
+    `errors` and nowhere else: it would otherwise lower accuracy for a reason that
+    has nothing to do with tagging."""
+    keys = list(keys)
+    tagged = [k for k in keys if k in result.tags]
+    tp: Counter[TopicCode] = Counter()
+    fp: Counter[TopicCode] = Counter()
+    fn: Counter[TopicCode] = Counter()
+    sentiment_matrix: dict[str, Counter[str]] = defaultdict(Counter)
+    urgency_matrix: dict[str, Counter[str]] = defaultdict(Counter)
+    for key in tagged:
+        want, got = truth[key], result.tags[key]
+        predicted = {t.code for t in got.topics}
+        for topic in predicted & want.topics:
+            tp[topic] += 1
+        for topic in predicted - want.topics:
+            fp[topic] += 1
+        for topic in want.topics - predicted:
+            fn[topic] += 1
+        sentiment_matrix[want.sentiment.value][got.sentiment.value] += 1
+        urgency_matrix[want.urgency.value][got.urgency.value] += 1
+
+    per_topic = {t.value: _f1(tp[t], fp[t], fn[t]) for t in TopicCode}
+    with_support = [m["f1"] for m in per_topic.values() if m["support"] and m["f1"] is not None]
+    sentiment_right = sum(sentiment_matrix[s][s] for s in sentiment_matrix)
+    urgency_right = sum(urgency_matrix[u][u] for u in urgency_matrix)
+    return {
+        "items": len(keys),
+        "errors": len(keys) - len(tagged),
+        "topics": {
+            "micro": _f1(sum(tp.values()), sum(fp.values()), sum(fn.values())),
+            # The plain mean over the topics that occur: a rare topic counts as
+            # much as a common one, which the micro average hides.
+            "macroF1": round(sum(with_support) / len(with_support), 3) if with_support else None,
+            "perTopic": per_topic,
+        },
+        "sentiment": {
+            "accuracy": _ratio(sentiment_right, len(tagged)),
+            # truth -> predicted -> count
+            "confusion": {k: dict(v) for k, v in sorted(sentiment_matrix.items())},
+        },
+        "urgency": {
+            "accuracy": _ratio(urgency_right, len(tagged)),
+            "confusion": {k: dict(v) for k, v in sorted(urgency_matrix.items())},
+        },
+    }
+
+
+def _short(metrics: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "items": metrics["items"],
+        "errors": metrics["errors"],
+        "topicsMicroF1": metrics["topics"]["micro"]["f1"],
+        "sentimentAccuracy": metrics["sentiment"]["accuracy"],
+        "urgencyAccuracy": metrics["urgency"]["accuracy"],
+    }
+
+
+def run_eval(
+    provider: Provider,
+    items: Sequence[ItemIn],
+    truth: dict[str, Truth],
+    *,
+    batch_size: int,
+    mask: bool,
+) -> dict[str, Any]:
+    result = tag_items(provider, items, batch_size=batch_size, mask=mask)
+    keys = [item.id for item in items]
+    by_kind: dict[str, list[str]] = defaultdict(list)
+    for key in keys:
+        by_kind[truth[key].kind].append(key)
+    return {
+        "provider": {"modelId": provider.model_id, "promptVersion": provider.prompt_version},
+        "masked": mask,
+        "batchSize": batch_size,
+        **score(keys, truth, result),
+        "byKind": {kind: _short(score(k, truth, result)) for kind, k in sorted(by_kind.items())},
+    }
+```
+
+`apps/api/src/feedback_insights/settings.py` (the new base class):
+
+```python
+class AiSettings(BaseSettings):
+    """The AI part alone: the eval command needs it, and no database."""
+
+    model_config = SettingsConfigDict(
+        # Environment variables only; unknown variables are ignored because the
+        # pod's environment also holds Kubernetes' own variables.
+        env_file=None,
+        extra="ignore",
+        frozen=True,
+    )
+
+    # Which provider tags the items. Only "fake" until the Bedrock provider (A6).
+    ai_provider: Literal["fake"] = "fake"
+    # E-mail addresses and phone numbers become [email] and [phone] before a
+    # text goes to the provider. On unless someone turns it off on purpose.
+    mask_pii: bool = True
+    # Items per provider call: fewer calls, a lower cost per item with Bedrock;
+    # small enough that one bad answer does not waste much.
+    ai_batch_size: int = Field(default=10, ge=1, le=20)
+
+    # Here, not in Settings, because every command logs, the eval too.
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+
+
+class Settings(AiSettings):
+    ...
+```
+
+`apps/api/src/feedback_insights/cli.py` (the new command):
+
+```python
+def run_eval(data_dir: Path, sample: int | None, seed: int) -> None:
+    """Tag the sample files with the configured provider and compare the tags
+    with the ground truth. Needs no database; with Bedrock (A6) it costs money,
+    so --sample keeps the run small."""
+    settings = load_settings(AiSettings)
+    configure_logging(settings.log_level)
+    log = logging.getLogger("eval")
+    log_masking(settings)
+    try:
+        items, truth = ai_eval.load_sample(data_dir)
+    except ai_eval.EvalDataError as exc:
+        log.error("eval refused", extra={"reason": str(exc)})
+        raise SystemExit(1) from None
+    chosen = ai_eval.choose(items, sample, seed)
+    report = ai_eval.run_eval(
+        make_provider(settings),
+        chosen,
+        truth,
+        batch_size=settings.ai_batch_size,
+        mask=settings.mask_pii,
+    )
+    # The report on stdout as one JSON object, like import-csv's.
+    print(json.dumps({"sample": sample, "seed": seed, **report}))
+```

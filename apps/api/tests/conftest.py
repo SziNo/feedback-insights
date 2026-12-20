@@ -46,7 +46,17 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     # A developer's own DB_* variables must not leak into the tests.
     for name in list(os.environ):
         if name.startswith(
-            ("DB_", "TRUSTED_PROXY_", "LOG_LEVEL", "PORT", "COOKIE_", "SESSION_", "IMPORT_")
+            (
+                "DB_",
+                "TRUSTED_PROXY_",
+                "LOG_LEVEL",
+                "PORT",
+                "COOKIE_",
+                "SESSION_",
+                "IMPORT_",
+                "AI_",
+                "MASK_PII",
+            )
         ):
             monkeypatch.delenv(name)
 

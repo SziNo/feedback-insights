@@ -463,3 +463,96 @@ one of them is smaller, the upload fails before the app sees it, and the app's o
 tried live in the platform phase.
 
 </details>
+
+## Phase A5a: provider interface, the fake provider, masking, eval
+
+### 1. Why is the star rating not sent to the provider, when it obviously says something about the sentiment?
+
+<details>
+<summary>Answer</summary>
+
+Because the mismatch list compares the stars with the sentiment read from the text. A model that saw "5 stars" would
+lean towards positive, and the ironic or mis-tapped reviews the list exists for would disappear. The channel and the
+product are sent, because they help with the topics and hide nothing.
+
+</details>
+
+### 2. A Bedrock answer tags nine items correctly and gives the tenth a topic that is not in the list. What happens, and why not refuse the whole answer?
+
+<details>
+<summary>Answer</summary>
+
+`parse_batch` checks every item on its own: the nine get their tags, the tenth gets the error `invalid: topics.0.code`,
+and the worker (A5b) retries only that one. Refusing the whole answer would mean paying again for nine good tags. The
+error names the field, never the value, because the answer may quote the customer's text.
+
+</details>
+
+### 3. The schema was planned as `strict`. Why are only the numbers, the summary and the id strict now?
+
+<details>
+<summary>Answer</summary>
+
+In Pydantic's strict mode an enum field refuses a plain string such as `"negative"` from a Python dict, and that is
+exactly what Bedrock's tool answer will be. So the enums parse from their string values (and still accept only the
+listed ones), while `sentiment_score`, `confidence`, `summary` and `id` are strict: `"0.8"` instead of `0.8` is an
+error, not a silent conversion.
+
+</details>
+
+### 4. Why does the phone pattern refuse to start after a hyphen, and how do you know it works on real-looking data?
+
+<details>
+<summary>Answer</summary>
+
+Order numbers (`OM-2026-381802`) and dates (`2026-03-14`) contain long digit runs after a hyphen; a pattern allowed to
+start there would turn them into `[phone]`. The proof is the whole sample: all 108 `pii` items are masked, and the
+3,892 others, full of order numbers, dates and prices, come out unchanged. With a deliberately looser pattern that
+test failed.
+
+</details>
+
+### 5. Which phone numbers does the masking miss, and what does that mean for real data?
+
+<details>
+<summary>Answer</summary>
+
+Every number that does not start with `+` or `0`, for example a North American `415-555-1234`, and numbers written
+with dots. Names, postal addresses and account numbers are not masked at all. It is enough for the generated sample;
+real customer data, especially from other countries, needs a broader solution before it goes to a model.
+
+</details>
+
+### 6. The fake provider scores 0.986 topic F1. Why is that number not evidence of anything?
+
+<details>
+<summary>Answer</summary>
+
+Its keyword lists were written knowing the generator's small world, so it is expected to score high. It also cannot
+read an instruction, so its injection rows say nothing about prompt injection. The eval exists for the Bedrock
+provider (A6); the fake numbers only show that the eval and the pipeline work.
+
+</details>
+
+### 7. Why does the eval read the CSV files instead of the tagged items in the database?
+
+<details>
+<summary>Answer</summary>
+
+So that it writes nothing, needs no import and no database settings, and gives the same report whatever state the
+database is in. It also uses the same `tag_items` path as the worker, so masking and batching are the same; with
+`--sample` and `--seed` it is the reproducible, small run Szino will pay for in A6.
+
+</details>
+
+### 8. In A5b the dispatcher re-sends a `queued` item only after `QUEUE_STALE_MINUTES`. Why must that be longer than visibility timeout × max receives?
+
+<details>
+<summary>Answer</summary>
+
+Until then the first message may still be delivered again; a second message would only cause double processing, and
+with Bedrock, double cost. After the last delivery the message goes to the dead-letter queue and the drain marks the
+item `failed`, so after the threshold only really lost messages are left to re-send. The settings refuse a shorter
+threshold at start.
+
+</details>

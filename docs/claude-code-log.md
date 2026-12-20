@@ -238,3 +238,39 @@ bad_sort` for relevance without a search.
 - **The compose check rebuilt `feedback-insights-api:local`** from this branch, because the compose file names that
   tag; it was not deleted this time, but Szino's local image is now the A4 build. The next `docker compose up --build`
   makes it again.
+
+## Phase A5a: provider interface, the fake provider, masking, eval
+
+### Done on its own
+
+- Planned the whole A5 phase; Szino chose the split into two pull requests and the dispatcher in the worker.
+- Checked the masking against the whole sample before writing its tests (108 `pii` items masked, nothing else
+  changed), then checked the whole-sample test against a deliberately loose pattern: three tests failed, as they
+  should.
+- Ran the eval on all 4,000 items and in the built image, read-only, with the sample mounted.
+
+### Corrected or added by Szino
+
+- During planning: the re-send threshold for stuck `queued` items must be longer than a message's life in the queue,
+  as a setting with its reason; and a note for the platform phase that only the worker needs SQS permissions.
+- On approving the plan: the dead-letter drain must never spoil a `done` or human-reviewed item; the SQS client needs
+  short timeouts because the dispatcher holds row locks while it sends; a note for A6 that a provider call must stay
+  under the visibility timeout or extend it; and the masking's limits written in the notes and the README. The first
+  three are A5b work and are recorded in the notes now.
+
+### Changed from the approved plan
+
+- **The schema is not strict as a whole.** Strict mode would refuse `"negative"` for an enum from a Python dict, which
+  is Bedrock's answer format. Only numbers, the summary and the id are strict.
+- **Zero topics are allowed** (the plan did not say); forcing a topic would make wrong tags.
+- **`log_level` moved into `AiSettings`**, and `load_settings` now takes the settings class: the eval needs neither a
+  database nor a second settings loader.
+
+### Unsure or wrong
+
+- **The ground truth's topic separator** was assumed to be `|`; it is `;`. The first eval run would have scored every
+  two-topic item as wrong; found by looking at the file before the first run.
+- Ruff flagged `EMAIL_TOKEN`/`PHONE_TOKEN` as possible hard-coded passwords (S105); renamed to `..._MASK` instead of
+  silencing the rule.
+- The fake provider's keywords were written once and not tuned on the eval's results. Its numbers are high anyway;
+  tuning them would only make a meaningless number look better.
