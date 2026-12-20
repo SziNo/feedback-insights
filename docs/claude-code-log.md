@@ -94,7 +94,7 @@ correct, and what went wrong. Short and honest.
 ### The ruleset, applied
 
 - Applied after Szino's OK with `gh api --method POST repos/SziNo/feedback-insights/rulesets --input
-  .github/rulesets/main.json`, once CI had run green on the A1 pull request.
+.github/rulesets/main.json`, once CI had run green on the A1 pull request.
 - Read back from the API:
   - `enforcement: active`;
   - target `~DEFAULT_BRANCH`, no bypass actors;
