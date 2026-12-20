@@ -1,0 +1,39 @@
+# Secrets and real values never go into git (the repository is public).
+# Only *.example files are committed; they show the shape, never a real value.
+.env
+.env.*
+!*.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*
+*.tfvars
+
+# Database dumps may hold real customer data.
+*.sql.gz
+*.dump
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node
+node_modules/
+dist/
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+
+# Claude Code: personal, local settings
+.claude/settings.local.json
+
+# Deliberately NOT ignored: *.csv. The generated sample data and its ground truth
+# are part of the repository.
