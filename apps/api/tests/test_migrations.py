@@ -12,7 +12,16 @@ from feedback_insights.vocabulary import TOPIC_LABELS
 
 pytestmark = pytest.mark.mysql
 
-CORE_TABLES = {"topic", "feedback", "feedback_topic", "app_user", "user_session", "login_failure"}
+CORE_TABLES = {
+    "topic",
+    "feedback",
+    "feedback_topic",
+    "app_user",
+    "user_session",
+    "login_failure",
+    "import_job",
+    "export_log",
+}
 
 
 def _tables(engine: Engine) -> set[str]:
@@ -46,7 +55,7 @@ def test_upgrade_twice_changes_nothing(mysql_engine: Engine) -> None:
     migrate.upgrade(mysql_engine)
     migrate.upgrade(mysql_engine)
     with mysql_engine.connect() as conn:
-        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0002"
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0003"
 
 
 def test_topic_rows_equal_the_vocabulary(mysql_engine: Engine) -> None:
@@ -79,6 +88,8 @@ def test_check_constraints_have_their_fixed_names(mysql_engine: Engine) -> None:
         "ck_feedback_topic_confidence_range",
         "ck_app_user_role",
         "ck_app_user_failed_logins_not_negative",
+        "ck_import_job_source",
+        "ck_import_job_status",
     }
 
 
@@ -114,3 +125,31 @@ def test_a_second_migrate_waits_for_the_lock(mysql_engine: Engine) -> None:
         with pytest.raises(RuntimeError, match="holds the lock"):
             migrate.upgrade(mysql_engine, lock_timeout=1)
         holder.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": migrate.LOCK_NAME})
+
+
+def test_downgrade_to_0002_keeps_users_and_feedback(mysql_engine: Engine) -> None:
+    migrate.upgrade(mysql_engine)
+    migrate.downgrade(mysql_engine, "0002")
+    tables = _tables(mysql_engine)
+    assert {"feedback", "app_user"} <= tables
+    assert not tables & {"import_job", "export_log"}
+    columns = {c["name"] for c in inspect(mysql_engine).get_columns("feedback")}
+    assert not columns & {"import_job_id", "content_hash"}
+    # MySQL's own index for the topic foreign key is back, as 0002 left it (the
+    # upgrade's new index had replaced it, see the 0003 downgrade).
+    link_indexes = {i["name"] for i in inspect(mysql_engine).get_indexes("feedback_topic")}
+    assert link_indexes == {"fk_feedback_topic_topic_id_topic"}
+    migrate.upgrade(mysql_engine)
+
+
+def test_feedback_text_has_a_fulltext_index(mysql_engine: Engine) -> None:
+    migrate.upgrade(mysql_engine)
+    with mysql_engine.connect() as conn:
+        kind = conn.execute(
+            text(
+                "SELECT DISTINCT INDEX_TYPE FROM information_schema.STATISTICS"
+                " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'feedback'"
+                " AND INDEX_NAME = 'ft_feedback_text'"
+            )
+        ).scalar()
+    assert kind == "FULLTEXT"

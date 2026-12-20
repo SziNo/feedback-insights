@@ -90,3 +90,11 @@ def test_session_lifetimes(make_settings: Callable[..., Settings]) -> None:
     assert (settings.session_idle_minutes, settings.session_max_hours) == (120, 12)
     with pytest.raises(ValidationError):
         make_settings(SESSION_IDLE_MINUTES="1")  # below 5 minutes
+
+
+def test_import_limits_have_defaults_and_bounds(make_settings: Callable[..., Settings]) -> None:
+    settings = make_settings()
+    assert settings.import_max_bytes == 10 * 1024 * 1024
+    assert settings.import_max_rows == 50_000
+    with pytest.raises(ValidationError):
+        make_settings(IMPORT_MAX_BYTES="0")

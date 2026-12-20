@@ -189,3 +189,52 @@ Four additions after the plan was approved:
   was downgraded and migrated again. Editing a migration after applying it is fine only before it is merged.
 - **Deleted the `feedback-insights-api:local` image** while tearing down the check stack. Compose builds it again, but
   Szino's own local stack uses the same tag; it should not have been removed.
+
+## Phase A4: import, list with filters, FULLTEXT search, export
+
+### Done on its own
+
+- Planned the phase: the raw `text/csv` body instead of multipart, the file and row checks, the de-duplication key,
+  the lock, the transactions, the filter builder shared by list and export, the boolean-mode search, the batched
+  export. Szino chose the two open points (dry run with a second upload; a CLI import too).
+- Before writing the search, tried MySQL's behaviour on the test database: stopwords, short words and user operators.
+  The numbers (`+the` 0 rows, `+the*` 379, operators a syntax error) decided the design and are in the notes.
+- Checked three tests against deliberately broken code (the lock on another connection; a commit between export
+  batches) or against the first, accidentally broken version (the export).
+- Ran the whole flow in compose with curl, including the CLI import, a dry run, an 11 MiB upload and both exports.
+- Wrote `EXPLAIN` results and timings into the notes.
+
+### Corrected or added by Szino
+
+- Before the plan: the dry run with a second upload, and the CLI import.
+- During planning: the dry run is only informative; the real import checks everything again and returns its own
+  report, with a test.
+- After the plan was approved: the lock must be taken, held and released on one connection, with a comment that says
+  why; `export.csv` must be registered before `{id}`; and the notes must say that the 10 MiB upload has to be tried
+  live through CloudFront, the VPC origin and Envoy.
+
+### Changed from the approved plan
+
+- **The export is batched by `LIMIT/OFFSET` in one transaction**, not streamed with `yield_per`. The plan's version lost
+  every row after the first 500 (see below).
+- **`broken.csv` gives 4 new, 1 duplicate and 12 invalid rows**, not "13 invalid, 3 new" as the plan's verification
+  line said. The plan counted wrong; the file and its README were right.
+- Small additions not in the plan: `missing_date`, `external_id_too_long` and `product_too_long` row errors; a `422
+bad_sort` for relevance without a search.
+
+### Unsure or wrong
+
+- **The first export stopped after 500 rows, silently.** `yield_per` with `selectinload` on PyMySQL: the topics' query
+  abandoned the unbuffered main result. Only the test with 1,203 rows showed it; the smaller tests passed. The response
+  was still a `200`, so nothing but a row count would have noticed.
+- **The migration's downgrade took three attempts.** MySQL silently replaced the foreign key's own index with the new
+  one; the first downgrade could not drop it, and the second (re-creating an index by the old name) failed on a
+  database with a different history. The test database was left half migrated and had to be dropped and created again.
+  The third version restores the exact `0002` state, and a test checks it.
+- **A `text()` clause compared with `> 0`** for the search: mypy accepted it only because of `type: ignore` comments,
+  and it would most likely have failed at runtime. Replaced with SQLAlchemy's `mysql.match` before any test ran.
+- First drafts had a leftover placeholder (`_ = Field`), a crash when a file has no `external_id` column, and a test
+  helper typed as `object` with a dozen `type: ignore`s; all fixed before the checks.
+- **The compose check rebuilt `feedback-insights-api:local`** from this branch, because the compose file names that
+  tag; it was not deleted this time, but Szino's local image is now the A4 build. The next `docker compose up --build`
+  makes it again.

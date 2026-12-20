@@ -366,3 +366,100 @@ would change behind their back. Resetting a password is an admin action in the a
 recorded in the audit log.
 
 </details>
+
+## Phase A4: import, list with filters, FULLTEXT search, export
+
+### 1. The dry run already counted the new rows. Why does the real import check everything again?
+
+<details>
+<summary>Answer</summary>
+
+Because nothing ties the two requests together. Between them another import may bring some of the same items, or the
+user may send a different (or edited) file. The dry run keeps nothing, so the real import has only the bytes it gets;
+it parses and checks them again, and its report is the one that counts. A test imports an item between the two and
+the real report calls it a duplicate, while the preview had called it new.
+
+</details>
+
+### 2. `GET_LOCK` is taken on one connection, and the whole import runs on that same connection. What would go wrong with a normal `Session(engine)` for the writes?
+
+<details>
+<summary>Answer</summary>
+
+A MySQL named lock belongs to the connection that took it. `Session(engine)` takes any connection from the pool, so
+the writes could run on a connection that does not hold the lock, while a second import (on yet another connection)
+could not be stopped by it in a meaningful way; and a `RELEASE_LOCK` on the wrong connection releases nothing. A test
+checks from inside the writing transaction that `IS_USED_LOCK(name) = CONNECTION_ID()`; with the broken version it
+fails.
+
+</details>
+
+### 3. Two rows have the external ids `Café-1` and `cafe-1`. Why are they duplicates, and which part of the code notices?
+
+<details>
+<summary>Answer</summary>
+
+The column's collation, `utf8mb4_0900_ai_ci`, ignores accents (`ai`) and case (`ci`), so for the unique index they are
+the same value. The check before the insert folds case within the file but not accents, so both go into the same
+batch; the unique index refuses the batch with error 1062, the batch is retried row by row, and the refused row counts
+as a duplicate. Against items already in the database, the check asks MySQL itself, so the collation decides there
+too.
+
+</details>
+
+### 4. Why does a search for "the battery" drop the word "the" instead of passing `+the* +battery*` to MySQL?
+
+<details>
+<summary>Answer</summary>
+
+InnoDB does not index stopwords. As a required word (`+the`) it matches nothing, so the whole search would return no
+items. As a prefix (`+the*`) it matches "there", "them" and so on, so only 26 of the 408 battery items would be found.
+Words shorter than `innodb_ft_min_token_size` (3) are not in the index either. A test compares our stopword list with
+the server's.
+
+</details>
+
+### 5. Why is it not enough to put the user's search text into a bound parameter?
+
+<details>
+<summary>Answer</summary>
+
+The parameter stops SQL injection, but the text is still parsed by MySQL's boolean full-text syntax. Operators typed by
+a user change the meaning (`-battery` excludes, `"battery` starts a phrase), and many combinations (`++a`, `@3 x`)
+are a syntax error, which would be a `500`. So only letters and digits are kept, and the code builds the operators
+itself.
+
+</details>
+
+### 6. Why is the export fetched in pages of 500 inside one transaction, and not streamed as one result?
+
+<details>
+<summary>Answer</summary>
+
+With PyMySQL a streamed result is an unbuffered cursor: the connection cannot run another query until it is read to
+the end. Loading each batch's topics was such a query, and it abandoned the main result, so the first version stopped
+after 500 rows. Pages avoid that. One transaction keeps them consistent: under InnoDB's REPEATABLE READ every page sees
+the same snapshot, so items imported during the export cannot push rows from one page to the next and repeat them.
+
+</details>
+
+### 7. Why must `GET /api/feedback/export.csv` be registered before `GET /api/feedback/{id}`?
+
+<details>
+<summary>Answer</summary>
+
+Routes are matched in the order they were added, and `{id}` matches any path segment, `export.csv` too. The id is then
+validated as an integer and fails, so the client would get a `422` instead of the file.
+
+</details>
+
+### 8. The import allows 10 MiB. Where else must that be true before it works on AWS?
+
+<details>
+<summary>Answer</summary>
+
+On every hop in front of the app: CloudFront, the VPC origin and Envoy each have a body-size limit and a timeout. If
+one of them is smaller, the upload fails before the app sees it, and the app's own `413` never appears. It must be
+tried live in the platform phase.
+
+</details>

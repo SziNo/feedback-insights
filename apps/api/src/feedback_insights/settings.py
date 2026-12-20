@@ -54,6 +54,13 @@ class Settings(BaseSettings):
     session_idle_minutes: int = Field(default=120, ge=5, le=24 * 60)
     session_max_hours: int = Field(default=12, ge=1, le=7 * 24)
 
+    # The largest CSV an import accepts, in bytes and in data rows. The whole file
+    # is held in memory during the import (it is parsed twice: checked, then
+    # written), so the byte limit is also the memory bound per import. The
+    # sample's 4,000 rows are about 0.6 MB.
+    import_max_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
+    import_max_rows: int = Field(default=50_000, ge=1, le=500_000)
+
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     port: int = Field(default=8080, ge=1, le=65535)
 

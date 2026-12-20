@@ -4162,3 +4162,1772 @@ def downgrade() -> None:
     op.drop_table("user_session")
     op.drop_table("app_user")
 ```
+
+## Phase A4: import, list with filters, FULLTEXT search, the mismatch filter, export
+
+### What was built
+
+- **Migration `0003_import_search_export`:** two new tables, `import_job` and `export_log`; on `feedback` the columns
+  `import_job_id` and `content_hash` (unique), a FULLTEXT index on `text` and an index on `product`; on
+  `feedback_topic` an index `(topic_id, feedback_id)`.
+- **CSV import** (`imports/`): `parse.py` checks the file and every row (no database); `service.py` finds the
+  duplicates and writes the new items, under a MySQL lock, in one transaction.
+- **The list** (`feedback/query.py`): one filter builder for the list, its count and the export; the mismatch filter;
+  a safe FULLTEXT search.
+- **Eight endpoints:** for admins `POST /api/imports` (`?dryRun=true` for the preview), `GET /api/imports`,
+  `GET /api/imports/{id}`; for both roles `GET /api/feedback`, `GET /api/feedback/export.csv`,
+  `GET /api/feedback/{id}`, `GET /api/topics`, `GET /api/products`.
+- **One command:** `feedback-insights import-csv FILE [--dry-run]`, the same import without a login.
+- **Two settings** (`IMPORT_MAX_BYTES`, 10 MiB; `IMPORT_MAX_ROWS`, 50,000), **two metrics** (`import_rows_total{result}`,
+  `exports_total`), `audit` lines for every import and export.
+- **New error codes:** `file_too_large`, `empty_file`, `invalid_encoding`, `invalid_header`, `invalid_csv`,
+  `too_many_rows`, `import_in_progress`, `bad_search`, `bad_sort`; and the row error codes (`empty_text`, `bad_date`,
+  `future_date`, `bad_channel`, `missing_channel`, `bad_rating`, `rating_not_allowed`, `text_too_long`,
+  `invalid_utf8`, `missing_field`, `extra_field`, `missing_date`, `external_id_too_long`, `product_too_long`).
+
+### Why: the decisions
+
+**The import's preview** (decided by Szino before the plan)
+
+- **`?dryRun=true`, then the same file again.** The dry run checks and counts, writes nothing and creates no job. It
+  keeps nothing between the two requests, so it works with any number of `api` copies and needs no clean-up.
+  **Rejected:** a stored preview (the file in the database as a `MEDIUMBLOB`, a "previewed" job, a confirm endpoint):
+  one upload instead of two, but storage, expiry and clean-up for a convenience. Keeping the file in memory or in
+  `/tmp` was never an option: the confirm request may reach another copy.
+- **The dry run is only informative** (Szino's addition): the real import trusts nothing from it. It parses and checks
+  the bytes it gets, and its own report is the one that counts, because the database (a duplicate arriving in between)
+  or the file may have changed. Two tests: an item imported between the dry run and the real run is counted as a
+  duplicate, not as new as the preview said; and a file changed between the two is checked as uploaded.
+
+**The upload**
+
+- **The body is the CSV itself (`Content-Type: text/csv`), not a multipart form.** No `python-multipart` dependency
+  (it has had denial-of-service bugs), and the size limit is simply a count of the bytes read. The frontend sends the
+  file with `fetch` either way. **Rejected:** multipart, the usual form upload, for no gain here.
+- **The size limit is counted while reading,** so a chunked upload without a `Content-Length` is stopped at
+  10 MiB + one chunk; a declared size over the limit is refused before reading. The route is `async` for this, then
+  runs the parsing and the database work in the thread pool.
+- **The 10 MiB must reach the app** (Szino's addition): CloudFront, the VPC origin and Envoy each have their own
+  body-size limit and timeout. **Platform phase: try a 10 MiB upload live through the whole chain.** Also written in
+  `apps/api/README.md`.
+
+**The checks**
+
+- **Whole-file errors stop the import** (not UTF-8, a wrong header, too big, too many rows, broken quoting); **row
+  errors only skip the row.** One bad line must not throw away the other 3,999.
+- **UTF-8 only, a BOM allowed** (Excel writes one). The bytes are decoded with `surrogateescape`, so the one row of
+  `broken.csv` with invalid bytes is refused alone, as A2 intended. UTF-16 (NUL bytes) refuses the file. A Latin-1
+  file cannot be told from UTF-8 by its bytes: its rows with accents are refused one by one (a test shows it).
+- **An unknown column refuses the file,** as `extra="forbid"` does for JSON: a misspelt `ratting` column would
+  otherwise drop every rating without a word. The columns may come in any order; the optional ones may be missing.
+- **A time without a zone is refused.** The same text means different instants in different offices, and guessing
+  would shift the trends by hours. Five minutes in the future are allowed (a source system's clock may run ahead).
+- **Text up to 10,000 characters** (at most 40,000 bytes in utf8mb4, well inside a `TEXT`). Python's `csv` module
+  refuses fields over 131,072 characters with an error that would stop the whole file; its limit is raised, since the
+  upload limit already bounds every field.
+- **One error per row**, the first found; the job keeps the first 100 (line, external id, code, message), the count
+  covers all. The line is where the row starts, so a multi-line text still points to the right place.
+
+**De-duplication**
+
+- **The key is the `external_id` if there is one, otherwise a SHA-256 of channel, time, product and text.** The hash
+  is stored (`content_hash`, unique) only for items without an `external_id`; MySQL allows any number of `NULL`s in a
+  unique index. **Rejected:** a hash on every item: two items with different source ids but the same words ("Great
+  product!") would merge.
+- **External ids are compared as the database compares them.** The column's collation (`utf8mb4_0900_ai_ci`) ignores
+  case and accents: `OH-1` and `oh-1`, `Café-1` and `cafe-1` are one value. The check before the insert asks the
+  database (so its collation decides) and folds case within the file. Accents within one file are caught by the unique
+  index: a batch that hits it is retried row by row, and the refused row counts as a duplicate. Only MySQL's
+  duplicate-key error (1062) is treated so; any other integrity error fails the import.
+- **Duplicates within the file and against the database are both "duplicate".**
+
+**One import at a time, on one connection**
+
+- **`GET_LOCK('feedback_insights_import', 0)`**: a second import meanwhile gets `409 import_in_progress` at once. The
+  duplicate check reads first and writes later, which is only safe while nobody else writes; with several `api`
+  copies and the CLI, only a database lock covers them all. **Rejected:** waiting for the lock (a request would hang
+  behind a large import); relying on the unique indexes alone (they would catch the race, but the counts in the report
+  would be wrong).
+- **The lock is taken, held and released on one connection** (Szino's addition). `GET_LOCK` belongs to a MySQL
+  connection, not to a transaction or a process. So the import takes one connection from the pool, takes the lock,
+  commits that small transaction (the lock outlives it), runs a `Session` bound to that same connection for every
+  transaction (the job row, the items with the final counts, or the `failed` status), and releases the lock on it in
+  a `finally`. Were the pool to hand out another connection in between, that one would write without the lock. A test
+  asks, from inside the writing transaction, `IS_USED_LOCK(name) = CONNECTION_ID()`; it was checked against a broken
+  version (the `Session` on a pooled connection): the test then failed with `[0] == [1]`.
+
+**All or nothing**
+
+- **The job row is committed first** (`running`), so an import that dies half way is still visible. **The items and
+  the job's counts commit in one transaction** (`done`): a done job always matches the items it brought. On an error
+  the items roll back and the job becomes `failed`. A test makes the insert fail after writing: no items, a `failed`
+  job, and the next import runs (the lock was released).
+- **A refused file writes nothing, not even a job.** The answer says why; there is nothing to look at later.
+- **Batched inserts** of 1,000 rows, each in a savepoint, so a duplicate in one batch is retried without losing the
+  others.
+
+**The list**
+
+- **One filter builder** (`build_conditions`) for the list, the count and the export. The export is therefore always
+  exactly the list the user was looking at; a test compares the two.
+- **Repeatable parameters mean "any of"** (`channel=chat&channel=email`), and different parameters combine with AND.
+  For topics "any of" is the usual question ("delivery or returns").
+- **`from` is inclusive, `to` exclusive**, so `from=2026-03-01&to=2026-04-01` is exactly March. A time with a zone is
+  converted to UTC; one without is taken as UTC, as the database holds it.
+- **The mismatch filter in one expression:** 4–5 stars with a negative sentiment, or 1–2 stars with a positive one.
+  An item without a rating or without tags is never a mismatch. A test imports the sample, tags every item with the
+  generator's intended sentiment, and the filter finds exactly the 125 planted mismatches, nothing else.
+- **Offset paging with a total**, not keyset paging: the frontend wants page numbers and "4,004 items"; at this size
+  `OFFSET` is cheap. **Every sort ends in the id**, so rows with the same time keep one order and paging never repeats
+  or skips one (a test pages through seven items with the same time). An unrated item sorts last both ways: MySQL puts
+  `NULL` first in ascending order, which would bury the real answers.
+- **The list has an `excerpt`** (280 characters); the whole text is in the item's detail. A page of 100 long texts
+  would otherwise be a megabyte.
+- **`sentimentScore` is a number in the JSON**, not the string a `Decimal` would become.
+
+**FULLTEXT search**
+
+- **BOOLEAN MODE, every word required, each as a prefix:** "battery drain" finds "the battery drains"; "batter" finds
+  "battery". **Rejected:** NATURAL LANGUAGE mode (any word matches, so "battery drain" returns every battery item);
+  `LIKE '%…%'` (a full scan, no ranking).
+- **Only letters and digits reach `AGAINST`.** Tried on the test database first: a user's operators are MySQL syntax
+  errors (`++a`, `@3 x`, `+(*` all gave error 1064), which would be 500s; others silently change the meaning. The
+  terms are also bound as a parameter (SQLAlchemy's `mysql.match`), never formatted into the SQL.
+- **Stopwords and words under three letters are dropped first.** Also tried first: `+the` matched 0 of 4,000 items (a
+  stopword is not in the index, so a required one matches nothing), and `+the*` matched 379 (as a prefix it finds
+  "there", "them"), so "the battery" would have found 26 items instead of 408. The list is InnoDB's default; a test
+  compares it with the server's `INNODB_FT_DEFAULT_STOPWORD`, and `innodb_ft_min_token_size` with 3. If an RDS
+  parameter group ever changes them, that test fails.
+- **A search with no usable word is a `422 bad_search`,** not an unfiltered list: "the" returning everything would look
+  like a result.
+- **`sort=relevance`** orders by the match score; without `q` it is a `422 bad_sort`.
+
+**The export**
+
+- **The same parameters and the same query as the list.** `GET /api/feedback/export.csv` is registered **before**
+  `GET /api/feedback/{id}` (Szino's addition): routes match in order, and the item route would take `export.csv` as an
+  id and answer `422`. A test asks for the export and gets a CSV.
+- **Streamed in batches of 500** by `LIMIT/OFFSET`, all in one transaction. **Changed while testing:** the first
+  version streamed one result (`yield_per`) and loaded the topics of each batch with `selectinload`. With PyMySQL a
+  streamed result is an unbuffered cursor, and the topics' query on the same connection abandoned it ("Previous
+  unbuffered result was left incomplete"): the export silently ended after 500 rows. A test with 1,203 rows found it.
+  Now each batch is its own query; InnoDB's REPEATABLE READ (MySQL's default) gives every batch of one transaction the
+  same snapshot, so items imported during an export cannot shift a page. A test imports 20 newer items between two
+  batches: no repeated row, none of the new ones; with a commit between the batches the same test got 530 rows instead
+  of 510.
+- **Its own database session** inside the stream: the request's session belongs to the request, and the stream goes on
+  after the endpoint has returned.
+- **Logged before the first byte** (`export_log`: who, the filters as JSON, the row count; and an `audit` line): an
+  export that breaks off half way was still an export. The count is taken just before the stream starts.
+- **CSV injection** (A0's decision): a text cell starting with `=`, `+`, `-`, `@`, a tab or a carriage return gets a `'`
+  in front; numbers are untouched (`-0.500` stays a number). UTF-8 with a BOM, so Excel shows accents right; `\r\n`
+  line ends (RFC 4180).
+- **No limit on the export size:** the batches keep the memory at one batch, and every export is logged.
+
+**The migration**
+
+- **Written by hand,** checked by the existing test that compares the migrated schema with the models.
+- **The downgrade needed a trick, found by the tests.** When `0003` creates `(topic_id, feedback_id)`, MySQL silently
+  drops the index it had created itself for the `topic_id` foreign key, because the new one can serve the key. The
+  first downgrade then failed: the key now needed our index. The second attempt put back a plain index under the old
+  name, which failed on a database whose history was different. Now the downgrade drops the foreign key, drops the
+  index, and adds the key again, so MySQL creates its implicit index once more: exactly the state `0002` left. A test
+  checks the indexes after a downgrade to `0002`.
+- **Adding a FULLTEXT index rebuilds the table once** (InnoDB adds a hidden `FTS_DOC_ID` column). On 4,000 rows that
+  is a moment; on a large live table it would need a maintenance window. Written in the migration.
+- **`import_job.created_by` and `export_log.user_id` are `ON DELETE SET NULL`:** the records outlive a user. Users are
+  only disabled today, but the log must not depend on that.
+
+**The command**
+
+- **`import-csv` calls the same service** as the API (`source: cli`, no user), prints the report as one JSON line, and
+  exits 1 for a refused file, a busy lock or an error. The image does not contain `sample-data/` (`.dockerignore`), so
+  in compose the folder is mounted read-only:
+  `docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate import-csv /data/feedback.csv`.
+
+### How it works
+
+The import, on one connection (`imports/service.py`):
+
+```python
+with engine.connect() as conn:
+    got_lock = conn.execute(text("SELECT GET_LOCK(:name, 0)"), {"name": LOCK_NAME}).scalar()
+    conn.commit()  # the lock outlives the transaction
+    if got_lock != 1:
+        raise ImportBusyError
+    try:
+        _locked_import(conn, ...)  # Session(bind=conn): job row, items + counts, or "failed"
+    finally:
+        conn.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": LOCK_NAME})
+        conn.commit()
+```
+
+The search terms (`feedback/query.py`):
+
+```python
+fulltext_query("The BATTERY, the battery!! +drains-fast")  # -> "+battery* +drains* +fast*"
+mysql.match(Feedback.text.expression, against=terms).in_boolean_mode()  # bound, never formatted
+```
+
+The list and the export share one dependency and one query:
+
+```python
+@router.get("/export.csv")  # before "/{feedback_id}"
+def export_feedback(request: Request, user: CurrentUser, db: Db, now: Now, f: Filter, sort: Sort): ...
+```
+
+### Results
+
+- **Tests:** 255 (119 without a database, 136 against MySQL 9.7), about 24 seconds locally. A3 had 170. New: 24 parser
+  tests, 25 import tests, 34 list/search/export tests, and migration and settings tests.
+- **Checks:** ruff, ruff format and mypy (strict, 62 files) are clean.
+- **Three tests were checked against deliberately broken code:** the lock on another connection (`[0] == [1]`), a
+  commit between export batches (530 rows instead of 510), and, not on purpose, the first export (500 rows of 1,203).
+- **Import timing** (4,000 rows, local MySQL 9.7): 0.85–1.0 s new (most of it is the FULLTEXT index), 0.22 s when all
+  are duplicates, 0.06 s for a dry run.
+- **`EXPLAIN`** (4,000 items, each with one topic, `LIMIT 25`), all under 5 ms:
+
+  | Query                       | Plan                                                                              |
+  | --------------------------- | --------------------------------------------------------------------------------- |
+  | the default list            | `ix_feedback_received_at`, backward index scan, 25 rows read                      |
+  | `channel=chat`, `product=…` | the same index scan with a filter (low selectivity: the optimizer's right choice) |
+  | `topic=battery`             | `ix_feedback_topic_topic_id_feedback_id`, "Using index" (the new index alone)     |
+  | `q=battery drain`           | `ft_feedback_text` (fulltext)                                                     |
+  | `GET /api/products`         | `ix_feedback_product`, "Using index for group-by"                                 |
+
+- **Image:** 277 MB (unchanged). The smoke test passed.
+- **Compose, with curl:** `migrate` → `0003`; `import-csv` twice (4,000 new, then 4,000 duplicates); `create-admin`;
+  login; a dry run of `broken.csv` `200` (17 rows: 4 new, 1 duplicate, 12 invalid, no job); the real import `201`; an
+  11 MiB upload `413 file_too_large`; the list (4,004 items); `q=battery&channel=survey` (102); `q=++@` `422
+bad_search`; the export of `channel=chat` (549 rows, BOM, `Content-Disposition`), of everything 4,004 rows; `audit`
+  lines for the import and both exports. No password appeared in the logs.
+
+### The code, with its comments
+
+The tests are not copied here; they are in `apps/api/tests/` (`test_import_parse.py`, `test_imports.py`,
+`test_feedback.py`), and each test's name says what it proves. The model, settings and CLI changes are small additions
+to files shown in earlier phases; their new parts are in the files themselves.
+
+`apps/api/src/feedback_insights/migrations/versions/0003_import_search_export.py`:
+
+```python
+"""Import jobs, the export log, and what search, filters and de-duplication need.
+
+Revision ID: 0003
+Revises: 0002
+Create Date: 2026-12-20
+
+- import_job and export_log: new tables;
+- feedback: import_job_id (which import brought the item), content_hash (the
+  de-duplication key of items without an external_id), a FULLTEXT index on text,
+  an index on product;
+- feedback_topic: an index (topic_id, feedback_id) for the topic filter.
+
+The enum CHECKs get their full names, as in 0001 and 0002 (`op` does not apply our
+naming convention, and CHECK names are schema-wide in MySQL).
+
+Adding a FULLTEXT index to a table that has none rebuilds the table once (InnoDB
+adds a hidden FTS_DOC_ID column). On 4,000 rows that is a moment; on a large live
+table it would deserve a maintenance window.
+"""
+
+from collections.abc import Sequence
+from typing import Any
+
+import sqlalchemy as sa
+from alembic import op
+
+revision: str = "0003"
+down_revision: str | None = "0002"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+TABLE_OPTIONS: dict[str, Any] = {
+    "mysql_engine": "InnoDB",
+    "mysql_charset": "utf8mb4",
+    "mysql_collate": "utf8mb4_0900_ai_ci",
+}
+
+
+def _enum(*values: str, table: str, column: str) -> sa.Enum:
+    # VARCHAR + CHECK, as in models.str_enum.
+    return sa.Enum(
+        *values,
+        name=op.f(f"ck_{table}_{column}"),
+        native_enum=False,
+        create_constraint=True,
+        length=max(len(v) for v in values),
+    )
+
+
+def upgrade() -> None:
+    op.create_table(
+        "import_job",
+        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("created_by", sa.BigInteger(), nullable=True),
+        sa.Column(
+            "source", _enum("api", "cli", table="import_job", column="source"), nullable=False
+        ),
+        sa.Column("filename", sa.String(length=255), nullable=True),
+        sa.Column(
+            "status",
+            _enum("running", "done", "failed", table="import_job", column="status"),
+            nullable=False,
+        ),
+        sa.Column("rows_total", sa.Integer(), server_default="0", nullable=False),
+        sa.Column("rows_new", sa.Integer(), server_default="0", nullable=False),
+        sa.Column("rows_duplicate", sa.Integer(), server_default="0", nullable=False),
+        sa.Column("rows_invalid", sa.Integer(), server_default="0", nullable=False),
+        sa.Column("errors", sa.JSON(), nullable=False),
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.Column("finished_at", sa.DateTime(), nullable=True),
+        sa.ForeignKeyConstraint(
+            ["created_by"],
+            ["app_user.id"],
+            name=op.f("fk_import_job_created_by_app_user"),
+            ondelete="SET NULL",
+        ),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_import_job")),
+        **TABLE_OPTIONS,
+    )
+    op.create_index(op.f("ix_import_job_created_by"), "import_job", ["created_by"])
+    op.create_index(op.f("ix_import_job_created_at"), "import_job", ["created_at"])
+
+    op.create_table(
+        "export_log",
+        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("user_id", sa.BigInteger(), nullable=True),
+        sa.Column("filters", sa.JSON(), nullable=False),
+        sa.Column("row_count", sa.Integer(), nullable=False),
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["user_id"],
+            ["app_user.id"],
+            name=op.f("fk_export_log_user_id_app_user"),
+            ondelete="SET NULL",
+        ),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_export_log")),
+        **TABLE_OPTIONS,
+    )
+    op.create_index(op.f("ix_export_log_user_id"), "export_log", ["user_id"])
+    op.create_index(op.f("ix_export_log_created_at"), "export_log", ["created_at"])
+
+    op.add_column("feedback", sa.Column("import_job_id", sa.BigInteger(), nullable=True))
+    op.add_column("feedback", sa.Column("content_hash", sa.String(length=64), nullable=True))
+    op.create_foreign_key(
+        op.f("fk_feedback_import_job_id_import_job"),
+        "feedback",
+        "import_job",
+        ["import_job_id"],
+        ["id"],
+        ondelete="SET NULL",
+    )
+    op.create_index(op.f("ix_feedback_import_job_id"), "feedback", ["import_job_id"])
+    op.create_unique_constraint(op.f("uq_feedback_content_hash"), "feedback", ["content_hash"])
+    op.create_index(op.f("ix_feedback_product"), "feedback", ["product"])
+    op.create_index(op.f("ft_feedback_text"), "feedback", ["text"], mysql_prefix="FULLTEXT")
+
+    op.create_index(
+        op.f("ix_feedback_topic_topic_id_feedback_id"),
+        "feedback_topic",
+        ["topic_id", "feedback_id"],
+    )
+
+
+def downgrade() -> None:
+    # When the upgrade created this index, MySQL silently dropped the index it had
+    # made itself for the topic_id foreign key, because the new one can serve the
+    # key. The key now depends on our index, so it cannot simply be dropped. Drop
+    # the key, then the index, then add the key again: MySQL makes its implicit
+    # index once more, which is exactly the state 0002 left.
+    op.drop_constraint(
+        op.f("fk_feedback_topic_topic_id_topic"), "feedback_topic", type_="foreignkey"
+    )
+    op.drop_index(op.f("ix_feedback_topic_topic_id_feedback_id"), table_name="feedback_topic")
+    op.create_foreign_key(
+        op.f("fk_feedback_topic_topic_id_topic"), "feedback_topic", "topic", ["topic_id"], ["id"]
+    )
+    op.drop_index(op.f("ft_feedback_text"), table_name="feedback")
+    op.drop_index(op.f("ix_feedback_product"), table_name="feedback")
+    op.drop_constraint(op.f("uq_feedback_content_hash"), "feedback", type_="unique")
+    # The foreign key first: MySQL refuses to drop the index it still needs.
+    op.drop_constraint(op.f("fk_feedback_import_job_id_import_job"), "feedback", type_="foreignkey")
+    op.drop_index(op.f("ix_feedback_import_job_id"), table_name="feedback")
+    op.drop_column("feedback", "content_hash")
+    op.drop_column("feedback", "import_job_id")
+    op.drop_table("export_log")
+    op.drop_table("import_job")
+```
+
+`apps/api/src/feedback_insights/imports/parse.py`:
+
+```python
+"""Reading an import CSV: the file's checks, then one check per row.
+
+Pure functions, no database: the same parse serves the dry run and the real
+import, and the tests can run every case of `broken.csv` without MySQL.
+
+A problem with the whole file (another encoding, a wrong header, too big) stops
+the import with one error. A problem with a row only skips that row: one bad line
+in a file of 4,000 must not throw the other 3,999 away.
+"""
+
+import csv
+import hashlib
+import io
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from feedback_insights.vocabulary import RATED_CHANNELS, Channel
+
+REQUIRED_COLUMNS = ("channel", "received_at", "text")
+OPTIONAL_COLUMNS = ("external_id", "product", "rating")
+KNOWN_COLUMNS = frozenset(REQUIRED_COLUMNS + OPTIONAL_COLUMNS)
+
+# Longer than any real piece of feedback, well inside what a MySQL TEXT holds
+# (65,535 bytes; 10,000 characters are at most 40,000 bytes in utf8mb4).
+MAX_TEXT_CHARS = 10_000
+MAX_EXTERNAL_ID_CHARS = 64
+MAX_PRODUCT_CHARS = 100
+# A source system's clock may run a little ahead of ours; more than this is a
+# wrong date, not a clock difference.
+FUTURE_TOLERANCE = timedelta(minutes=5)
+
+UTF8_BOM = b"\xef\xbb\xbf"
+UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
+
+# Python's csv module refuses a field over 131,072 characters by default and
+# raises an error that would stop the whole file. The byte limit of the upload
+# already bounds every field, so the module's own limit is lifted, and a too-long
+# text becomes that row's error instead. (A process-wide setting, but nothing else
+# in the app reads CSV.)
+csv.field_size_limit(1 << 30)
+
+
+class FileError(Exception):
+    """The whole file is refused; `code` is the API error code."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class RowError:
+    # The line in the file where the row starts (the header is line 1), so a
+    # spreadsheet user can find it.
+    line: int
+    external_id: str | None
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class ParsedRow:
+    line: int
+    external_id: str | None
+    channel: Channel
+    product: str | None
+    received_at: datetime  # naive UTC, as the database holds it
+    rating: int | None
+    text: str
+
+    def content_hash(self) -> str:
+        """The de-duplication key of a row without an external_id."""
+        # The unit separator cannot appear in a field, so ("ab", "c") and
+        # ("a", "bc") never give the same input.
+        parts = (
+            self.channel.value,
+            self.received_at.isoformat(),
+            self.product or "",
+            self.text,
+        )
+        return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
+
+    def dedup_key(self) -> tuple[str, str]:
+        # casefold: the external_id column's collation ignores case, so "oh-1"
+        # and "OH-1" are the same item to the database, and must be here too.
+        if self.external_id is not None:
+            return ("external_id", self.external_id.casefold())
+        return ("content_hash", self.content_hash())
+
+
+@dataclass(frozen=True)
+class ParseResult:
+    rows: list[ParsedRow]
+    errors: list[RowError]
+    rows_total: int
+
+
+class _RowRefusedError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _decode(data: bytes) -> str:
+    if not data.strip():
+        raise FileError("empty_file", "The file is empty.")
+    if data.startswith(UTF16_BOMS) or b"\x00" in data:
+        # UTF-16 (Excel's "Unicode text") is full of NUL bytes; UTF-8 text never
+        # contains one.
+        raise FileError("invalid_encoding", "The file must be UTF-8 (it looks like UTF-16).")
+    data = data.removeprefix(UTF8_BOM)  # Excel's "CSV UTF-8" starts with one
+    # surrogateescape keeps bytes that are not UTF-8 as markers instead of
+    # failing the whole file; the row that holds them is then refused alone.
+    return data.decode("utf-8", errors="surrogateescape")
+
+
+def _has_bad_bytes(value: str) -> bool:
+    return any("\udc80" <= ch <= "\udcff" for ch in value)
+
+
+def _printable(value: str) -> str:
+    """A value that may hold undecodable bytes, made safe to show and store."""
+    return value.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
+
+
+def _header(record: list[str]) -> list[str]:
+    names = [name.strip() for name in record]
+    duplicates = sorted({n for n in names if names.count(n) > 1})
+    if duplicates:
+        raise FileError("invalid_header", f"Columns appear twice: {', '.join(duplicates)}.")
+    missing = [c for c in REQUIRED_COLUMNS if c not in names]
+    if missing:
+        raise FileError("invalid_header", f"Required columns are missing: {', '.join(missing)}.")
+    unknown = [n for n in names if n not in KNOWN_COLUMNS]
+    if unknown:
+        # Refused, not ignored: a misspelt "ratting" column would otherwise drop
+        # every rating without a word.
+        raise FileError(
+            "invalid_header",
+            f"Unknown columns: {', '.join(unknown)}. "
+            f"Allowed: {', '.join(REQUIRED_COLUMNS + OPTIONAL_COLUMNS)}.",
+        )
+    return names
+
+
+def _received_at(value: str, now: datetime) -> datetime:
+    if not value:
+        raise _RowRefusedError("missing_date", "received_at is empty.")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise _RowRefusedError(
+            "bad_date", "received_at must be an ISO 8601 date and time, e.g. 2026-03-02T10:15:00Z."
+        ) from None
+    if parsed.tzinfo is None:
+        # Without a zone the same text means different instants in different
+        # offices; guessing would shift trends by hours.
+        raise _RowRefusedError("bad_date", "received_at needs a time zone (Z or +hh:mm).")
+    utc = parsed.astimezone(UTC).replace(tzinfo=None, microsecond=0)
+    if utc > now + FUTURE_TOLERANCE:
+        raise _RowRefusedError("future_date", "received_at is in the future.")
+    return utc
+
+
+def _rating(value: str, channel: Channel) -> int | None:
+    if not value:
+        return None
+    if channel not in RATED_CHANNELS:
+        raise _RowRefusedError(
+            "rating_not_allowed", f"Only app_review and survey items have a rating, not {channel}."
+        )
+    if not value.isdecimal() or not value.isascii():
+        raise _RowRefusedError("bad_rating", "rating must be a whole number from 1 to 5.")
+    rating = int(value)
+    if not 1 <= rating <= 5:
+        raise _RowRefusedError("bad_rating", "rating must be a whole number from 1 to 5.")
+    return rating
+
+
+def _row(fields: dict[str, str], line: int, now: datetime) -> ParsedRow:
+    if any(_has_bad_bytes(v) for v in fields.values()):
+        raise _RowRefusedError("invalid_utf8", "The row contains bytes that are not UTF-8.")
+
+    external_id = fields.get("external_id", "").strip() or None
+    if external_id is not None and len(external_id) > MAX_EXTERNAL_ID_CHARS:
+        raise _RowRefusedError(
+            "external_id_too_long", f"external_id is longer than {MAX_EXTERNAL_ID_CHARS}."
+        )
+
+    channel_value = fields["channel"].strip()
+    if not channel_value:
+        raise _RowRefusedError("missing_channel", "channel is empty.")
+    try:
+        channel = Channel(channel_value)
+    except ValueError:
+        allowed = ", ".join(c.value for c in Channel)
+        raise _RowRefusedError(
+            "bad_channel", f"Unknown channel '{channel_value}'; allowed: {allowed}."
+        ) from None
+
+    received_at = _received_at(fields["received_at"].strip(), now)
+    rating = _rating(fields.get("rating", "").strip(), channel)
+
+    product = fields.get("product", "").strip() or None
+    if product is not None and len(product) > MAX_PRODUCT_CHARS:
+        raise _RowRefusedError("product_too_long", f"product is longer than {MAX_PRODUCT_CHARS}.")
+
+    text = fields["text"].strip()
+    if not text:
+        raise _RowRefusedError("empty_text", "text is empty.")
+    if len(text) > MAX_TEXT_CHARS:
+        raise _RowRefusedError(
+            "text_too_long", f"text is longer than {MAX_TEXT_CHARS:,} characters."
+        )
+
+    return ParsedRow(
+        line=line,
+        external_id=external_id,
+        channel=channel,
+        product=product,
+        received_at=received_at,
+        rating=rating,
+        text=text,
+    )
+
+
+def parse_csv(data: bytes, now: datetime, max_rows: int) -> ParseResult:
+    """Check a whole file. Raises FileError; returns the valid rows and the row errors."""
+    reader = csv.reader(io.StringIO(_decode(data), newline=""), strict=True)
+    rows: list[ParsedRow] = []
+    errors: list[RowError] = []
+    rows_total = 0
+    header: list[str] | None = None
+    line = 1
+    try:
+        for record in reader:
+            # reader.line_num is the line where this record ended; a quoted text
+            # may span several lines, so the start is remembered separately.
+            start, line = line, reader.line_num + 1
+            if not record:  # a blank line
+                continue
+            if header is None:
+                header = _header(record)
+                continue
+            rows_total += 1
+            if rows_total > max_rows:
+                raise FileError("too_many_rows", f"The file has more than {max_rows:,} rows.")
+            try:
+                if len(record) != len(header):
+                    code = "missing_field" if len(record) < len(header) else "extra_field"
+                    raise _RowRefusedError(
+                        code, f"The row has {len(record)} fields; the header has {len(header)}."
+                    )
+                rows.append(_row(dict(zip(header, record, strict=True)), start, now))
+            except _RowRefusedError as problem:
+                raw_id = ""
+                if "external_id" in header and header.index("external_id") < len(record):
+                    raw_id = record[header.index("external_id")].strip()
+                errors.append(
+                    RowError(
+                        line=start,
+                        external_id=_printable(raw_id)[:MAX_EXTERNAL_ID_CHARS] or None,
+                        code=problem.code,
+                        message=problem.message,
+                    )
+                )
+    except csv.Error as exc:
+        # A quote that is never closed, for example: the rest of the file cannot
+        # be read reliably, so the whole file is refused.
+        raise FileError(
+            "invalid_csv", f"The file is not valid CSV near line {line}: {exc}."
+        ) from None
+    if header is None:
+        raise FileError("empty_file", "The file has no header row.")
+    return ParseResult(rows=rows, errors=errors, rows_total=rows_total)
+```
+
+`apps/api/src/feedback_insights/imports/service.py`:
+
+```python
+"""Running an import: parse, find the duplicates, write the new items.
+
+The API and the CLI call `run_import`; both get the same report. A dry run does
+everything but write. The real import never trusts an earlier dry run: it parses
+and checks the uploaded bytes again, because the file or the database (a duplicate
+arriving in between) may have changed since.
+"""
+
+import logging
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import Connection, Engine, insert, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from feedback_insights.imports.parse import ParsedRow, RowError, parse_csv
+from feedback_insights.metrics import IMPORT_ROWS
+from feedback_insights.models import Feedback, ImportJob
+from feedback_insights.vocabulary import ImportSource, ImportStatus
+
+audit = logging.getLogger("audit")
+
+# One import at a time, across every api copy and the CLI: the duplicate check
+# reads first and writes later, which is only safe while nobody else writes.
+LOCK_NAME = "feedback_insights_import"
+# Rows per INSERT statement and per IN (...) lookup.
+BATCH_SIZE = 1000
+# The row errors kept in the job and in the report: enough to fix a file.
+MAX_ERRORS_KEPT = 100
+# MySQL's error number for a duplicate key in a unique index.
+ER_DUP_ENTRY = 1062
+
+
+class ImportBusyError(Exception):
+    """Another import holds the lock."""
+
+
+@dataclass
+class ImportReport:
+    dry_run: bool
+    rows_total: int
+    rows_new: int
+    rows_duplicate: int
+    rows_invalid: int
+    errors: list[RowError] = field(default_factory=list)
+    job_id: int | None = None
+    status: ImportStatus | None = None
+
+
+def error_dicts(errors: Iterable[RowError]) -> list[dict[str, object]]:
+    """Row errors as stored in the job: the same camelCase keys the API returns."""
+    return [
+        {"line": e.line, "externalId": e.external_id, "code": e.code, "message": e.message}
+        for e in errors
+    ]
+
+
+def _chunks[T](items: Sequence[T], size: int = BATCH_SIZE) -> Iterator[Sequence[T]]:
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+def _existing_keys(db: Session, rows: Sequence[ParsedRow]) -> set[tuple[str, str]]:
+    """The keys of `rows` already in the database. The database compares, so its
+    collation decides what counts as the same external_id."""
+    found: set[tuple[str, str]] = set()
+    ids = [r.external_id for r in rows if r.external_id is not None]
+    for chunk in _chunks(ids):
+        for value in db.scalars(
+            select(Feedback.external_id).where(Feedback.external_id.in_(chunk))
+        ):
+            if value is not None:
+                found.add(("external_id", value.casefold()))
+    hashes = [r.content_hash() for r in rows if r.external_id is None]
+    for chunk in _chunks(hashes):
+        for value in db.scalars(
+            select(Feedback.content_hash).where(Feedback.content_hash.in_(chunk))
+        ):
+            if value is not None:
+                found.add(("content_hash", value))
+    return found
+
+
+def _split_new(db: Session, rows: Sequence[ParsedRow]) -> tuple[list[ParsedRow], int]:
+    """The rows to insert, and how many were duplicates (in the file or in the database)."""
+    existing = _existing_keys(db, rows)
+    seen: set[tuple[str, str]] = set()
+    new: list[ParsedRow] = []
+    for row in rows:
+        key = row.dedup_key()
+        if key in existing or key in seen:
+            continue
+        seen.add(key)
+        new.append(row)
+    return new, len(rows) - len(new)
+
+
+def _values(row: ParsedRow, job_id: int) -> dict[str, Any]:
+    return {
+        "external_id": row.external_id,
+        "channel": row.channel,
+        "product": row.product,
+        "received_at": row.received_at,
+        "rating": row.rating,
+        "text": row.text,
+        "import_job_id": job_id,
+        "content_hash": row.content_hash() if row.external_id is None else None,
+    }
+
+
+def _is_duplicate(exc: IntegrityError) -> bool:
+    return bool(exc.orig is not None and exc.orig.args and exc.orig.args[0] == ER_DUP_ENTRY)
+
+
+def _insert(db: Session, rows: Sequence[ParsedRow], job_id: int) -> int:
+    """Insert the rows; returns how many went in.
+
+    The unique indexes have the last word: two external ids that differ only in an
+    accent ("café", "cafe") are the same to the collation, and our check before
+    did not see that. Such a batch is retried row by row, and the row the index
+    refuses counts as a duplicate. Any other integrity error is a bug and fails
+    the import.
+    """
+    inserted = 0
+    for chunk in _chunks(rows):
+        try:
+            with db.begin_nested():
+                db.execute(insert(Feedback), [_values(r, job_id) for r in chunk])
+            inserted += len(chunk)
+        except IntegrityError as exc:
+            if not _is_duplicate(exc):
+                raise
+            for row in chunk:
+                try:
+                    with db.begin_nested():
+                        db.execute(insert(Feedback), [_values(row, job_id)])
+                    inserted += 1
+                except IntegrityError as row_exc:
+                    if not _is_duplicate(row_exc):
+                        raise
+    return inserted
+
+
+def _dry_run(engine: Engine, rows: list[ParsedRow]) -> tuple[int, int]:
+    with Session(engine) as db:
+        new, duplicates = _split_new(db, rows)
+    return len(new), duplicates
+
+
+def _locked_import(
+    conn: Connection,
+    rows: list[ParsedRow],
+    report: ImportReport,
+    *,
+    now: datetime,
+    source: ImportSource,
+    user_id: int | None,
+    filename: str | None,
+) -> None:
+    # The Session runs on the connection that holds the lock: GET_LOCK belongs to
+    # one MySQL connection, so every transaction of the import must go through it.
+    with Session(bind=conn, expire_on_commit=False) as db:
+        job = ImportJob(
+            created_by=user_id,
+            source=source,
+            filename=filename,
+            status=ImportStatus.RUNNING,
+            rows_total=report.rows_total,
+            rows_invalid=report.rows_invalid,
+            errors=error_dicts(report.errors),
+            created_at=now,
+        )
+        db.add(job)
+        # Committed on its own, so a job that dies half way is still visible
+        # (as "running", then "failed" below).
+        db.commit()
+        report.job_id = job.id
+        try:
+            new, duplicates = _split_new(db, rows)
+            inserted = _insert(db, new, job.id)
+            report.rows_new = inserted
+            report.rows_duplicate = duplicates + (len(new) - inserted)
+            job.rows_new = report.rows_new
+            job.rows_duplicate = report.rows_duplicate
+            job.status = ImportStatus.DONE
+            job.finished_at = now
+            # The items and the job's counts commit together: a "done" job always
+            # matches the items it brought.
+            db.commit()
+        except Exception:
+            db.rollback()
+            job.status = ImportStatus.FAILED
+            job.finished_at = now
+            db.commit()
+            report.status = ImportStatus.FAILED
+            raise
+        report.status = ImportStatus.DONE
+
+
+def run_import(
+    engine: Engine,
+    data: bytes,
+    *,
+    now: datetime,
+    max_rows: int,
+    source: ImportSource,
+    user_id: int | None = None,
+    filename: str | None = None,
+    dry_run: bool = False,
+) -> ImportReport:
+    """Parse, check and (unless dry_run) write one CSV file.
+
+    Raises FileError for a refused file and ImportBusyError when another import
+    runs. A file error writes nothing, not even a job: the caller shows the reason.
+    """
+    parsed = parse_csv(data, now, max_rows)
+    report = ImportReport(
+        dry_run=dry_run,
+        rows_total=parsed.rows_total,
+        rows_new=0,
+        rows_duplicate=0,
+        rows_invalid=len(parsed.errors),
+        errors=parsed.errors[:MAX_ERRORS_KEPT],
+    )
+    if dry_run:
+        report.rows_new, report.rows_duplicate = _dry_run(engine, parsed.rows)
+        return report
+
+    # GET_LOCK is held by a MySQL connection, not by a transaction or a process.
+    # So the lock is taken on this one connection, every transaction of the
+    # import runs on it, and it is released on it at the end. Were the pool to
+    # hand out another connection in between, that one would run without the
+    # lock (and a RELEASE_LOCK there would release nothing).
+    with engine.connect() as conn:
+        got_lock = conn.execute(text("SELECT GET_LOCK(:name, 0)"), {"name": LOCK_NAME}).scalar()
+        # The lock outlives transactions; ending this one lets the Session below
+        # begin and commit its own transactions on the connection.
+        conn.commit()
+        if got_lock != 1:
+            raise ImportBusyError
+        try:
+            _locked_import(
+                conn,
+                parsed.rows,
+                report,
+                now=now,
+                source=source,
+                user_id=user_id,
+                filename=filename,
+            )
+        finally:
+            conn.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": LOCK_NAME})
+            conn.commit()
+
+    IMPORT_ROWS.labels(result="new").inc(report.rows_new)
+    IMPORT_ROWS.labels(result="duplicate").inc(report.rows_duplicate)
+    IMPORT_ROWS.labels(result="invalid").inc(report.rows_invalid)
+    audit.info(
+        "import done",
+        extra={
+            "actorId": user_id,
+            "source": source,
+            "jobId": report.job_id,
+            "rowsNew": report.rows_new,
+            "rowsDuplicate": report.rows_duplicate,
+            "rowsInvalid": report.rows_invalid,
+        },
+    )
+    return report
+```
+
+`apps/api/src/feedback_insights/routes/imports.py`:
+
+```python
+"""CSV import, admins only.
+
+The body is the CSV itself (`Content-Type: text/csv`), not a multipart form: no
+extra parser dependency, and the size limit is a simple count of the bytes read.
+The frontend sends the file with `fetch` either way.
+
+Preview: `?dryRun=true` checks the file and counts what would happen, writing
+nothing. The frontend then sends the same file again without it; that request
+checks everything again and its report is the one that counts.
+"""
+
+from typing import Annotated
+
+from fastapi import APIRouter, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
+from sqlalchemy import func, select
+
+from feedback_insights.api_models import ApiModel, UtcDatetime
+from feedback_insights.auth.deps import Admin, Db, Now
+from feedback_insights.errors import ApiError
+from feedback_insights.imports.parse import FileError
+from feedback_insights.imports.service import (
+    ImportBusyError,
+    ImportReport,
+    error_dicts,
+    run_import,
+)
+from feedback_insights.models import ImportJob
+from feedback_insights.settings import Settings
+from feedback_insights.vocabulary import ImportSource, ImportStatus
+
+router = APIRouter(prefix="/imports", tags=["imports"])
+
+CSV_MEDIA_TYPE = "text/csv"
+
+
+class RowErrorOut(ApiModel):
+    line: int
+    external_id: str | None
+    code: str
+    message: str
+
+
+class ImportReportOut(ApiModel):
+    dry_run: bool
+    # Null for a dry run: nothing was written, so there is no job.
+    job_id: int | None
+    status: ImportStatus | None
+    rows_total: int
+    rows_new: int
+    rows_duplicate: int
+    rows_invalid: int
+    # The first 100 row errors; rows_invalid has the full count.
+    errors: list[RowErrorOut]
+
+
+class ImportJobOut(ApiModel):
+    id: int
+    source: ImportSource
+    filename: str | None
+    created_by: int | None
+    status: ImportStatus
+    rows_total: int
+    rows_new: int
+    rows_duplicate: int
+    rows_invalid: int
+    created_at: UtcDatetime
+    finished_at: UtcDatetime | None
+
+
+class ImportJobDetailOut(ImportJobOut):
+    errors: list[RowErrorOut]
+
+
+class ImportJobPage(ApiModel):
+    items: list[ImportJobOut]
+    total: int
+    page: int
+    page_size: int
+
+
+def _report_out(report: ImportReport) -> ImportReportOut:
+    return ImportReportOut.model_validate(
+        {
+            "dry_run": report.dry_run,
+            "job_id": report.job_id,
+            "status": report.status,
+            "rows_total": report.rows_total,
+            "rows_new": report.rows_new,
+            "rows_duplicate": report.rows_duplicate,
+            "rows_invalid": report.rows_invalid,
+            "errors": error_dicts(report.errors),
+        }
+    )
+
+
+async def _read_body(request: Request, limit: int) -> bytes:
+    too_large = ApiError(
+        413, "file_too_large", f"The file is larger than {limit // (1024 * 1024)} MiB."
+    )
+    declared = request.headers.get("content-length", "")
+    # Refused before reading, when the client says the size up front.
+    if declared.isdecimal() and int(declared) > limit:
+        raise too_large
+    body = bytearray()
+    # Counted while reading, because a chunked upload declares no size: the
+    # memory used is never more than the limit plus one chunk.
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            raise too_large
+    return bytes(body)
+
+
+@router.post("", status_code=201)
+async def create_import(
+    request: Request,
+    response: Response,
+    admin: Admin,
+    now: Now,
+    dry_run: Annotated[bool, Query(alias="dryRun")] = False,
+    filename: Annotated[str | None, Query(max_length=255)] = None,
+) -> ImportReportOut:
+    media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if media_type != CSV_MEDIA_TYPE:
+        raise ApiError(415, "unsupported_media_type", "Send the file as text/csv.")
+    settings: Settings = request.app.state.settings
+    data = await _read_body(request, settings.import_max_bytes)
+    try:
+        # Parsing and the database calls block: they run in the thread pool,
+        # so the event loop keeps serving other requests meanwhile.
+        report = await run_in_threadpool(
+            run_import,
+            request.app.state.engine,
+            data,
+            now=now,
+            max_rows=settings.import_max_rows,
+            source=ImportSource.API,
+            user_id=admin.id,
+            filename=filename,
+            dry_run=dry_run,
+        )
+    except FileError as exc:
+        raise ApiError(422, exc.code, exc.message) from None
+    except ImportBusyError:
+        raise ApiError(
+            409, "import_in_progress", "Another import is running. Try again when it is done."
+        ) from None
+    if dry_run:
+        response.status_code = 200
+    return _report_out(report)
+
+
+@router.get("")
+def list_imports(
+    admin: Admin,
+    db: Db,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(alias="pageSize", ge=1, le=100)] = 20,
+) -> ImportJobPage:
+    total = db.scalar(select(func.count()).select_from(ImportJob)) or 0
+    jobs = db.scalars(
+        select(ImportJob)
+        .order_by(ImportJob.created_at.desc(), ImportJob.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    return ImportJobPage(
+        items=[ImportJobOut.model_validate(j) for j in jobs],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/{job_id}")
+def get_import(job_id: int, admin: Admin, db: Db) -> ImportJobDetailOut:
+    job = db.get(ImportJob, job_id)
+    if job is None:
+        raise ApiError(404, "not_found", "No such import.")
+    return ImportJobDetailOut.model_validate(job)
+```
+
+`apps/api/src/feedback_insights/feedback/query.py`:
+
+```python
+"""The filtered feedback list: one filter builder for the list, its count and the
+export, so an export is always exactly the list the user was looking at."""
+
+import re
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from enum import StrEnum
+
+from sqlalchemy import ColumnElement, Select, and_, case, or_, select
+from sqlalchemy.dialects import mysql
+from sqlalchemy.orm import selectinload
+
+from feedback_insights.models import Feedback, FeedbackTopic, Topic
+from feedback_insights.vocabulary import Channel, Sentiment, Status, TopicCode, Urgency
+
+# InnoDB's defaults (innodb_ft_min_token_size, INNODB_FT_DEFAULT_STOPWORD). A test
+# compares the list with the server's. Words shorter than this are not in the index.
+FT_MIN_TOKEN_SIZE = 3
+FT_STOPWORDS = frozenset(
+    {
+        "a",
+        "about",
+        "an",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "com",
+        "de",
+        "en",
+        "for",
+        "from",
+        "how",
+        "i",
+        "in",
+        "is",
+        "it",
+        "la",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "this",
+        "to",
+        "und",
+        "was",
+        "what",
+        "when",
+        "where",
+        "who",
+        "will",
+        "with",
+        "www",
+    }
+)
+MAX_SEARCH_WORDS = 10
+_WORD = re.compile(r"[^\W_]+")
+
+
+class SearchTermsError(ValueError):
+    """The search text has no word the index can find."""
+
+
+def fulltext_query(q: str) -> str:
+    """Turn what a user typed into a safe BOOLEAN MODE query: every word required,
+    each as a prefix ("batter" finds "battery").
+
+    Only letters and digits get through. MySQL's boolean operators (+ - @ ( ) " ~
+    < > *) typed by a user would change the meaning, and many combinations are a
+    syntax error, i.e. a 500. Stopwords and short words are dropped first: as a
+    required word a stopword matches nothing (InnoDB does not index it), and as
+    a prefix ("the*") it matches unrelated words ("there", "them").
+    """
+    words: list[str] = []
+    for word in _WORD.findall(q.lower()):
+        if len(word) >= FT_MIN_TOKEN_SIZE and word not in FT_STOPWORDS and word not in words:
+            words.append(word)
+    if not words:
+        raise SearchTermsError(
+            "Search for at least one word of three or more letters (common words such as "
+            "'the' are ignored)."
+        )
+    return " ".join(f"+{w}*" for w in words[:MAX_SEARCH_WORDS])
+
+
+def _match(terms: str) -> ColumnElement[float]:
+    # SQLAlchemy's MySQL construct: MATCH (text) AGAINST (:terms IN BOOLEAN MODE),
+    # with the terms bound as a parameter, never formatted into the SQL.
+    return mysql.match(Feedback.text.expression, against=terms).in_boolean_mode()
+
+
+class SortKey(StrEnum):
+    RECEIVED_AT = "receivedAt"
+    RECEIVED_AT_DESC = "-receivedAt"
+    RATING = "rating"
+    RATING_DESC = "-rating"
+    SENTIMENT_SCORE = "sentimentScore"
+    SENTIMENT_SCORE_DESC = "-sentimentScore"
+    RELEVANCE = "relevance"
+
+
+@dataclass(frozen=True)
+class FeedbackFilter:
+    received_from: datetime | None = None  # inclusive, naive UTC
+    received_to: datetime | None = None  # exclusive, naive UTC
+    channels: tuple[Channel, ...] = ()
+    products: tuple[str, ...] = ()
+    sentiments: tuple[Sentiment, ...] = ()
+    urgencies: tuple[Urgency, ...] = ()
+    statuses: tuple[Status, ...] = ()
+    # Any of these topics (OR): "delivery or returns" is the usual question.
+    topics: tuple[TopicCode, ...] = ()
+    human_reviewed: bool | None = None
+    mismatch: bool = False
+    q: str | None = None
+    # The search, already made safe; set from q by `with_search`.
+    fulltext: str | None = field(default=None, compare=False)
+
+    def as_log(self) -> dict[str, object]:
+        """The filter as plain JSON, for the export log."""
+        values: dict[str, object] = {}
+        if self.received_from:
+            values["from"] = self.received_from.isoformat()
+        if self.received_to:
+            values["to"] = self.received_to.isoformat()
+        for name in ("channels", "products", "sentiments", "urgencies", "statuses", "topics"):
+            items = getattr(self, name)
+            if items:
+                values[name] = [str(i) for i in items]
+        if self.human_reviewed is not None:
+            values["humanReviewed"] = self.human_reviewed
+        if self.mismatch:
+            values["mismatch"] = True
+        if self.q:
+            values["q"] = self.q
+        return values
+
+
+def mismatch_condition() -> ColumnElement[bool]:
+    """The stars and the AI's sentiment disagree: 4-5 stars with a negative text,
+    or 1-2 stars with a positive one. Items without a rating or without tags are
+    never a mismatch (a NULL comparison is not true)."""
+    return or_(
+        and_(Feedback.rating >= 4, Feedback.sentiment == Sentiment.NEGATIVE),
+        and_(Feedback.rating <= 2, Feedback.sentiment == Sentiment.POSITIVE),
+    )
+
+
+def build_conditions(f: FeedbackFilter) -> list[ColumnElement[bool]]:
+    conditions: list[ColumnElement[bool]] = []
+    if f.received_from is not None:
+        conditions.append(Feedback.received_at >= f.received_from)
+    if f.received_to is not None:
+        conditions.append(Feedback.received_at < f.received_to)
+    if f.channels:
+        conditions.append(Feedback.channel.in_(f.channels))
+    if f.products:
+        conditions.append(Feedback.product.in_(f.products))
+    if f.sentiments:
+        conditions.append(Feedback.sentiment.in_(f.sentiments))
+    if f.urgencies:
+        conditions.append(Feedback.urgency.in_(f.urgencies))
+    if f.statuses:
+        conditions.append(Feedback.status.in_(f.statuses))
+    if f.topics:
+        # The (topic_id, feedback_id) index answers this without the link table's rows.
+        tagged = (
+            select(FeedbackTopic.feedback_id)
+            .join(Topic, Topic.id == FeedbackTopic.topic_id)
+            .where(Topic.code.in_([t.value for t in f.topics]))
+        )
+        conditions.append(Feedback.id.in_(tagged))
+    if f.human_reviewed is not None:
+        conditions.append(Feedback.human_reviewed.is_(f.human_reviewed))
+    if f.mismatch:
+        conditions.append(mismatch_condition())
+    if f.fulltext is not None:
+        conditions.append(_match(f.fulltext) > 0)
+    return conditions
+
+
+def with_search(f: FeedbackFilter) -> FeedbackFilter:
+    """The filter with its search made safe. Raises SearchTermsError."""
+    if f.q is None or not f.q.strip():
+        return replace(f, q=None, fulltext=None)
+    return replace(f, fulltext=fulltext_query(f.q))
+
+
+def _nulls_last(column: ColumnElement[object]) -> ColumnElement[int]:
+    # MySQL puts NULL first in ascending order; an unrated or untagged item at
+    # the top of "lowest rating first" would hide the real answers.
+    return case((column.is_(None), 1), else_=0)
+
+
+def ordered(stmt: Select[Feedback], f: FeedbackFilter, sort: SortKey) -> Select[Feedback]:
+    """The sort, always ending in the id: rows with equal values keep one fixed
+    order, so paging never shows a row twice or skips one."""
+    if sort is SortKey.RELEVANCE and f.fulltext is not None:
+        return stmt.order_by(_match(f.fulltext).desc(), Feedback.id.desc())
+    column: ColumnElement[object]
+    if sort in (SortKey.RATING, SortKey.RATING_DESC):
+        column = Feedback.rating  # type: ignore[assignment]
+    elif sort in (SortKey.SENTIMENT_SCORE, SortKey.SENTIMENT_SCORE_DESC):
+        column = Feedback.sentiment_score  # type: ignore[assignment]
+    else:
+        column = Feedback.received_at  # type: ignore[assignment]
+    if sort.value.startswith("-") or sort is SortKey.RELEVANCE:
+        return stmt.order_by(_nulls_last(column), column.desc(), Feedback.id.desc())
+    return stmt.order_by(_nulls_last(column), column.asc(), Feedback.id.asc())
+
+
+def feedback_select(f: FeedbackFilter, sort: SortKey) -> Select[Feedback]:
+    stmt = (
+        select(Feedback)
+        .where(*build_conditions(f))
+        .options(selectinload(Feedback.topic_links).selectinload(FeedbackTopic.topic))
+    )
+    return ordered(stmt, f, sort)
+```
+
+`apps/api/src/feedback_insights/routes/feedback.py`:
+
+```python
+"""The feedback list, one item, the CSV export, and the values the filters offer.
+
+Analysts and admins alike. The list and the export take the same filter
+parameters through one dependency, and build the same query (feedback/query.py).
+"""
+
+import csv
+import io
+import logging
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import StreamingResponse
+from sqlalchemy import Engine, func, select
+from sqlalchemy.orm import Session
+
+from feedback_insights.api_models import ApiModel, UtcDatetime
+from feedback_insights.auth.deps import CurrentUser, Db, Now
+from feedback_insights.errors import ApiError
+from feedback_insights.feedback.query import (
+    FeedbackFilter,
+    SearchTermsError,
+    SortKey,
+    build_conditions,
+    feedback_select,
+    with_search,
+)
+from feedback_insights.metrics import EXPORTS
+from feedback_insights.models import ExportLog, Feedback, Topic
+from feedback_insights.vocabulary import (
+    Channel,
+    Sentiment,
+    Status,
+    TopicCode,
+    TopicSource,
+    Urgency,
+)
+
+router = APIRouter(prefix="/feedback", tags=["feedback"])
+lists_router = APIRouter(tags=["feedback"])
+audit = logging.getLogger("audit")
+
+EXCERPT_CHARS = 280
+EXPORT_BATCH = 500
+
+
+# --- response models ----------------------------------------------------------------
+
+
+class TopicOut(ApiModel):
+    code: TopicCode
+    label: str
+
+
+class FeedbackTopicOut(TopicOut):
+    source: TopicSource
+    # None for a person's tag.
+    confidence: float | None
+
+
+class FeedbackItemOut(ApiModel):
+    id: int
+    external_id: str | None
+    channel: Channel
+    product: str | None
+    received_at: UtcDatetime
+    rating: int | None
+    status: Status
+    sentiment: Sentiment | None
+    # A number in JSON, not the string a Decimal would become.
+    sentiment_score: float | None
+    urgency: Urgency | None
+    summary: str | None
+    human_reviewed: bool
+    topics: list[TopicCode]
+    # The start of the text; the whole text is in the item's detail.
+    excerpt: str
+
+
+class FeedbackPage(ApiModel):
+    items: list[FeedbackItemOut]
+    total: int
+    page: int
+    page_size: int
+
+
+class FeedbackDetailOut(ApiModel):
+    id: int
+    external_id: str | None
+    channel: Channel
+    product: str | None
+    language: str
+    text: str
+    received_at: UtcDatetime
+    rating: int | None
+    status: Status
+    sentiment: Sentiment | None
+    sentiment_score: float | None
+    urgency: Urgency | None
+    summary: str | None
+    topics: list[FeedbackTopicOut]
+    human_reviewed: bool
+    processed_at: UtcDatetime | None
+    model_id: str | None
+    prompt_version: str | None
+    import_job_id: int | None
+    created_at: UtcDatetime
+
+
+def _score(value: Decimal | None) -> float | None:
+    return float(value) if value is not None else None
+
+
+def _excerpt(text: str) -> str:
+    return text if len(text) <= EXCERPT_CHARS else text[: EXCERPT_CHARS - 1].rstrip() + "…"
+
+
+def _topic_codes(item: Feedback) -> list[TopicCode]:
+    return [
+        TopicCode(link.topic.code) for link in sorted(item.topic_links, key=lambda x: x.topic_id)
+    ]
+
+
+def _item_out(item: Feedback) -> FeedbackItemOut:
+    return FeedbackItemOut(
+        id=item.id,
+        external_id=item.external_id,
+        channel=item.channel,
+        product=item.product,
+        received_at=item.received_at,
+        rating=item.rating,
+        status=item.status,
+        sentiment=item.sentiment,
+        sentiment_score=_score(item.sentiment_score),
+        urgency=item.urgency,
+        summary=item.summary,
+        human_reviewed=item.human_reviewed,
+        topics=_topic_codes(item),
+        excerpt=_excerpt(item.text),
+    )
+
+
+# --- the filter parameters ----------------------------------------------------------
+
+
+def _naive_utc(value: datetime | None) -> datetime | None:
+    # A time with a zone is converted; one without is taken as UTC, as the
+    # database holds it.
+    if value is None or value.tzinfo is None:
+        return value
+    return value.astimezone(UTC).replace(tzinfo=None)
+
+
+def feedback_filter(
+    received_from: Annotated[
+        datetime | None, Query(alias="from", description="received at or after (inclusive)")
+    ] = None,
+    received_to: Annotated[
+        datetime | None, Query(alias="to", description="received before (exclusive)")
+    ] = None,
+    channel: Annotated[list[Channel] | None, Query()] = None,
+    product: Annotated[list[str] | None, Query()] = None,
+    sentiment: Annotated[list[Sentiment] | None, Query()] = None,
+    urgency: Annotated[list[Urgency] | None, Query()] = None,
+    status: Annotated[list[Status] | None, Query()] = None,
+    topic: Annotated[list[TopicCode] | None, Query(description="any of these topics")] = None,
+    human_reviewed: Annotated[bool | None, Query(alias="humanReviewed")] = None,
+    mismatch: Annotated[bool, Query(description="stars and sentiment disagree")] = False,
+    q: Annotated[str | None, Query(max_length=200, description="words in the text")] = None,
+) -> FeedbackFilter:
+    try:
+        return with_search(
+            FeedbackFilter(
+                received_from=_naive_utc(received_from),
+                received_to=_naive_utc(received_to),
+                channels=tuple(channel or ()),
+                products=tuple(product or ()),
+                sentiments=tuple(sentiment or ()),
+                urgencies=tuple(urgency or ()),
+                statuses=tuple(status or ()),
+                topics=tuple(topic or ()),
+                human_reviewed=human_reviewed,
+                mismatch=mismatch,
+                q=q,
+            )
+        )
+    except SearchTermsError as exc:
+        raise ApiError(422, "bad_search", str(exc)) from None
+
+
+Filter = Annotated[FeedbackFilter, Depends(feedback_filter)]
+
+
+def sort_key(f: Filter, sort: Annotated[SortKey, Query()] = SortKey.RECEIVED_AT_DESC) -> SortKey:
+    if sort is SortKey.RELEVANCE and f.fulltext is None:
+        raise ApiError(422, "bad_sort", "Sorting by relevance needs a search (q).")
+    return sort
+
+
+Sort = Annotated[SortKey, Depends(sort_key)]
+
+
+def _count(db: Session, f: FeedbackFilter) -> int:
+    return db.scalar(select(func.count()).select_from(Feedback).where(*build_conditions(f))) or 0
+
+
+# --- the routes ---------------------------------------------------------------------
+
+
+@router.get("")
+def list_feedback(
+    user: CurrentUser,
+    db: Db,
+    f: Filter,
+    sort: Sort,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(alias="pageSize", ge=1, le=100)] = 25,
+) -> FeedbackPage:
+    total = _count(db, f)
+    items = db.scalars(feedback_select(f, sort).offset((page - 1) * page_size).limit(page_size))
+    return FeedbackPage(
+        items=[_item_out(i) for i in items], total=total, page=page, page_size=page_size
+    )
+
+
+# --- the export ---------------------------------------------------------------------
+
+EXPORT_COLUMNS = (
+    "id",
+    "external_id",
+    "channel",
+    "product",
+    "received_at",
+    "rating",
+    "text",
+    "status",
+    "sentiment",
+    "sentiment_score",
+    "urgency",
+    "topics",
+    "summary",
+    "human_reviewed",
+)
+# A spreadsheet runs a cell that starts with one of these as a formula. OWASP:
+# put a ' in front. Only text cells: a negative number (sentiment_score) must
+# stay a number.
+FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def safe_cell(value: object) -> object:
+    if isinstance(value, str) and value.startswith(FORMULA_STARTS):
+        return "'" + value
+    return value
+
+
+def _export_row(item: Feedback) -> list[object]:
+    values: list[object] = [
+        item.id,
+        item.external_id or "",
+        item.channel.value,
+        item.product or "",
+        item.received_at.isoformat() + "Z",
+        item.rating if item.rating is not None else "",
+        item.text,
+        item.status.value,
+        item.sentiment.value if item.sentiment else "",
+        item.sentiment_score if item.sentiment_score is not None else "",
+        item.urgency.value if item.urgency else "",
+        ";".join(_topic_codes(item)),
+        item.summary or "",
+        "true" if item.human_reviewed else "false",
+    ]
+    return [safe_cell(v) for v in values]
+
+
+def _csv_lines(engine: Engine, f: FeedbackFilter, sort: SortKey) -> Iterator[bytes]:
+    """The file, written a batch at a time, so a large export never sits in memory.
+
+    Its own database session: the request's session (a dependency) belongs to the
+    request, and the stream goes on after the endpoint has returned.
+
+    Batches by LIMIT/OFFSET, not one streamed result (yield_per): with PyMySQL a
+    streamed result is an unbuffered cursor, and the topics' query for a batch
+    on the same connection abandons it; the first version of this export
+    stopped after 500 rows. All batches run in one transaction, and InnoDB's
+    REPEATABLE READ (MySQL's default) gives each the same snapshot, so items
+    imported during the export cannot shift a page and repeat or skip a row.
+    """
+    buffer = io.StringIO()
+    # RFC 4180 line ends; the BOM makes Excel read the file as UTF-8.
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    buffer.write("\ufeff")
+    writer.writerow(EXPORT_COLUMNS)
+    with Session(engine) as db:
+        offset = 0
+        while True:
+            batch = db.scalars(feedback_select(f, sort).offset(offset).limit(EXPORT_BATCH)).all()
+            for item in batch:
+                writer.writerow(_export_row(item))
+            yield buffer.getvalue().encode()
+            buffer.seek(0)
+            buffer.truncate()
+            if len(batch) < EXPORT_BATCH:
+                break
+            offset += EXPORT_BATCH
+            # The written items are not needed again: memory stays at one batch.
+            db.expunge_all()
+
+
+# Registered before "/{feedback_id}": routes match in order, and that one would
+# otherwise take "export.csv" as an id (and answer 422).
+@router.get("/export.csv", response_class=StreamingResponse)
+def export_feedback(
+    request: Request, user: CurrentUser, db: Db, now: Now, f: Filter, sort: Sort
+) -> StreamingResponse:
+    row_count = _count(db, f)
+    # Logged before the first byte is sent: an export that breaks off half way
+    # was still an export. The count is taken just before the stream starts.
+    db.add(ExportLog(user_id=user.id, filters=f.as_log(), row_count=row_count, created_at=now))
+    db.commit()
+    EXPORTS.inc()
+    audit.info(
+        "feedback exported",
+        extra={"actorId": user.id, "rowCount": row_count, "filters": f.as_log()},
+    )
+    filename = f"feedback-export-{now:%Y%m%d-%H%M%S}.csv"
+    return StreamingResponse(
+        _csv_lines(request.app.state.engine, f, sort),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/{feedback_id}")
+def get_feedback(feedback_id: int, user: CurrentUser, db: Db) -> FeedbackDetailOut:
+    item = db.get(Feedback, feedback_id)
+    if item is None:
+        raise ApiError(404, "not_found", "No such feedback item.")
+    links = sorted(item.topic_links, key=lambda x: x.topic_id)
+    return FeedbackDetailOut(
+        id=item.id,
+        external_id=item.external_id,
+        channel=item.channel,
+        product=item.product,
+        language=item.language,
+        text=item.text,
+        received_at=item.received_at,
+        rating=item.rating,
+        status=item.status,
+        sentiment=item.sentiment,
+        sentiment_score=_score(item.sentiment_score),
+        urgency=item.urgency,
+        summary=item.summary,
+        topics=[
+            FeedbackTopicOut(
+                code=TopicCode(link.topic.code),
+                label=link.topic.label,
+                source=link.source,
+                confidence=_score(link.confidence),
+            )
+            for link in links
+        ],
+        human_reviewed=item.human_reviewed,
+        processed_at=item.processed_at,
+        model_id=item.model_id,
+        prompt_version=item.prompt_version,
+        import_job_id=item.import_job_id,
+        created_at=item.created_at,
+    )
+
+
+# --- what the filters offer ---------------------------------------------------------
+
+
+@lists_router.get("/topics")
+def list_topics(user: CurrentUser, db: Db) -> list[TopicOut]:
+    return [
+        TopicOut(code=TopicCode(t.code), label=t.label)
+        for t in db.scalars(select(Topic).order_by(Topic.id))
+    ]
+
+
+@lists_router.get("/products")
+def list_products(user: CurrentUser, db: Db) -> list[str]:
+    # The product index makes this a walk over the index, not the table.
+    return [
+        p
+        for p in db.scalars(
+            select(Feedback.product)
+            .where(Feedback.product.is_not(None))
+            .distinct()
+            .order_by(Feedback.product)
+        )
+        if p is not None
+    ]
+```

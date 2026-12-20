@@ -45,7 +45,9 @@ BASE_ENV = {
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     # A developer's own DB_* variables must not leak into the tests.
     for name in list(os.environ):
-        if name.startswith(("DB_", "TRUSTED_PROXY_", "LOG_LEVEL", "PORT", "COOKIE_", "SESSION_")):
+        if name.startswith(
+            ("DB_", "TRUSTED_PROXY_", "LOG_LEVEL", "PORT", "COOKIE_", "SESSION_", "IMPORT_")
+        ):
             monkeypatch.delenv(name)
 
 
@@ -116,7 +118,7 @@ def db(mysql_engine: Engine) -> Iterator[Engine]:
 def _clear(engine: Engine) -> None:
     with engine.begin() as conn:
         # Sessions go with their users (ON DELETE CASCADE), links with their items.
-        for table in ("feedback", "app_user", "login_failure"):
+        for table in ("feedback", "import_job", "export_log", "app_user", "login_failure"):
             conn.execute(text(f"DELETE FROM {table}"))  # noqa: S608  # fixed names
 
 

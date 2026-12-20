@@ -6,7 +6,8 @@ summary). The tags are stored in plain database columns, so the team can filter,
 with SQL. It is not a chatbot.
 
 > **Status:** under construction. The backend skeleton (A1), the database schema and the sample data (A2), login and
-> the two roles (A3) are done; the features come in the next phases.
+> the two roles (A3), and the CSV import, the filtered list with full-text search and the export (A4) are done; the AI
+> tagging comes next.
 
 ## The data is generated
 
@@ -42,8 +43,8 @@ Kubernetes manifests, deploy) will live in a separate repository made from that 
 | A1    | backend skeleton, minimal CI, branch ruleset                              | done   |
 | A2    | data model, migrations, the data generator                                | done   |
 | A3    | login and the two roles (admin, analyst)                                  | done   |
-| A4    | import, list with filters, full-text search, export                       | next   |
-| A5    | the provider interface, the `fake` provider, masking, queue, worker, eval |        |
+| A4    | import, list with filters, full-text search, export                       | done   |
+| A5    | the provider interface, the `fake` provider, masking, queue, worker, eval | next   |
 | A6    | the `bedrock` provider                                                    |        |
 | A7    | human corrections, reprocessing, the weekly digest                        |        |
 | A8    | the frontend                                                              |        |
@@ -57,6 +58,7 @@ cp .env.example .env        # then change the passwords
 docker compose up --build   # MySQL 9.7, the migration, then the API on localhost:8080
 curl localhost:8080/readyz
 docker compose run --rm migrate create-admin --username admin   # the first admin; asks for a password
+docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate import-csv /data/feedback.csv   # 4,000 sample items
 ```
 
 How to run the API without Docker, the settings and the tests: [`apps/api/README.md`](apps/api/README.md).

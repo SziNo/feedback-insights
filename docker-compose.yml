@@ -5,6 +5,7 @@
 #   docker compose up --build   # migrate runs once, then the api starts
 #   curl localhost:8080/readyz
 #   docker compose run --rm migrate create-admin --username admin   # the first admin
+#   docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate import-csv /data/feedback.csv
 
 services:
   mysql:

@@ -1,8 +1,8 @@
 """The single entry point of the image: `feedback-insights <command>`.
 
-One image runs as several processes on the platform (api, migrate and cleanup now;
-worker and digest in later phases); the command decides which. argparse is enough for a few
-subcommands and adds no dependency.
+One image runs as several processes on the platform (api, migrate, cleanup and
+import-csv now; worker and digest in later phases); the command decides which.
+argparse is enough for a few subcommands and adds no dependency.
 """
 
 import argparse
@@ -17,12 +17,15 @@ from pydantic import ValidationError
 
 from feedback_insights import admin_cli, migrate
 from feedback_insights.app import create_app
-from feedback_insights.db import create_db_engine
+from feedback_insights.db import create_db_engine, utc_now
 from feedback_insights.generator import generate as gen
 from feedback_insights.generator import trends
 from feedback_insights.generator.write import write_all
+from feedback_insights.imports.parse import FileError
+from feedback_insights.imports.service import ImportBusyError, error_dicts, run_import
 from feedback_insights.logs import configure_logging
 from feedback_insights.settings import Settings
+from feedback_insights.vocabulary import ImportSource
 
 # The platform gives a pod 30 seconds after SIGTERM before it is killed; the
 # brief's budget is 25. uvicorn stops taking connections at once and waits at
@@ -112,6 +115,61 @@ def run_cleanup() -> None:
     logging.getLogger("cleanup").info("cleanup done", extra={"deleted": deleted})
 
 
+def run_import_csv(path: Path, dry_run: bool) -> None:
+    """The API's import, from a file: for loading the sample data or a first
+    export without logging in. The same checks, the same report, a job with
+    source "cli"."""
+    settings = load_settings()
+    configure_logging(settings.log_level)
+    log = logging.getLogger("import")
+    try:
+        if path.stat().st_size > settings.import_max_bytes:
+            log.error("import refused", extra={"code": "file_too_large"})
+            raise SystemExit(1)
+        data = path.read_bytes()
+    except OSError as exc:
+        log.error("import refused", extra={"code": "unreadable_file", "reason": exc.strerror})
+        raise SystemExit(1) from None
+    engine = create_db_engine(settings)
+    try:
+        report = run_import(
+            engine,
+            data,
+            now=utc_now(),
+            max_rows=settings.import_max_rows,
+            source=ImportSource.CLI,
+            filename=path.name,
+            dry_run=dry_run,
+        )
+    except FileError as exc:
+        log.error("import refused", extra={"code": exc.code, "reason": exc.message})
+        raise SystemExit(1) from None
+    except ImportBusyError:
+        log.error("import refused", extra={"code": "import_in_progress"})
+        raise SystemExit(1) from None
+    except Exception:
+        log.exception("import failed")
+        raise SystemExit(1) from None
+    finally:
+        engine.dispose()
+    # The report on stdout, as JSON, so a script can read the counts; the log
+    # lines stay one JSON object per line as well.
+    print(
+        json.dumps(
+            {
+                "dryRun": report.dry_run,
+                "jobId": report.job_id,
+                "status": report.status,
+                "rowsTotal": report.rows_total,
+                "rowsNew": report.rows_new,
+                "rowsDuplicate": report.rows_duplicate,
+                "rowsInvalid": report.rows_invalid,
+                "errors": error_dicts(report.errors),
+            }
+        )
+    )
+
+
 def run_generate(seed: int, end_date: date, count: int, out_dir: Path) -> None:
     # No settings and no database: the generator only writes files.
     configure_logging("INFO")
@@ -134,6 +192,11 @@ def main(argv: list[str] | None = None) -> None:
         help="read the password from the first line of stdin instead of a prompt",
     )
     commands.add_parser("cleanup", help="delete expired sessions and old login failures")
+    import_csv = commands.add_parser("import-csv", help="import a feedback CSV file")
+    import_csv.add_argument("file", type=Path)
+    import_csv.add_argument(
+        "--dry-run", action="store_true", help="check and count only, write nothing"
+    )
     generate = commands.add_parser("generate", help="write the sample CSV files")
     generate.add_argument("--seed", type=int, default=gen.DEFAULT_SEED)
     generate.add_argument(
@@ -154,6 +217,8 @@ def main(argv: list[str] | None = None) -> None:
         run_create_admin(args.username, args.password_stdin)
     elif args.command == "cleanup":
         run_cleanup()
+    elif args.command == "import-csv":
+        run_import_csv(args.file, args.dry_run)
     elif args.command == "generate":
         run_generate(args.seed, args.end_date, args.count, args.out_dir)
 
