@@ -8492,11 +8492,17 @@ AI_PROVIDER=bedrock AWS_REGION=eu-west-1 uv run feedback-insights eval --split d
   nothing (no credentials were given to it).
 - **Compose (fake provider), the whole sample:** 4,000 items from `new` to `done`, no retry, no loop error, `/readyz`
   ok.
-- **A flaky test from A5b, not fixed here:** in about 1 run in 4 of `test_sqs.py` one of its ElasticMQ tests fails (a
-  message not yet back after its 1-second visibility, or not yet in the dead-letter queue when the drain looks). It
-  fails just as often with the old Region, and the pure queue test (no A6 code) fails too. A longer long poll did not
-  fix it, so the cause is not understood yet; it is left for a separate change rather than patched by guessing. If CI
-  hits it, a re-run passes.
+- **A flaky test from A5b, fixed at the end of A6 (Szino's request):** about 1 run in 4 of `test_sqs.py` failed, with
+  the old Region too, and in tests without any A6 code. The cause: the tests slept a fixed 1.2–1.5 s after a 1-second
+  visibility and then took one empty receive as proof that the message had moved to the dead-letter queue. ElasticMQ
+  does not make a message visible again to the millisecond; when it came back a little late, the "empty" receive only
+  meant "still hidden", nothing moved, and the drain found an empty dead-letter queue. (A longer long poll alone did
+  not help, because the empty receive was still read as "moved".) Now the tests poll until a deadline (15 s):
+  `receive_again` until the message is delivered again, and `wait_until_dead` until the dead-letter queue's
+  `ApproximateNumberOfMessages` shows it, failing if the message is delivered once too often meanwhile. **Evidence:**
+  30 runs of `test_sqs.py` in a row, each exit code
+  recorded: 30 of 30 passed (11 tests each, 7.9–10.1 s per run, about 11 s before: the deadlines return as soon as
+  ElasticMQ has acted).
 - **Estimates (Nova Lite), before calibration:** 50 items $0.002, 500 items $0.019, 1,000 items $0.038; **after:**
   $0.002, $0.019, $0.039.
 
@@ -8560,7 +8566,75 @@ above; nothing in the change is about it.)
 - **Rejected:** few-shot examples in the prompt (they would come from this sample, which is exactly the fit Szino
   ruled out, and cost input tokens on every call); a rule per misread item.
 
-PAID_RUNS_PLACEHOLDER
+**Dev, 500 items again, prompt `bedrock-3`.** From Szino's log (`/tmp/dev500-v3.log`).
+
+- 50 of 50 calls `tool_use`, `textBlocks` 0. 96,994 input and 38,039 output tokens, **$0.0194** (estimate 98,602 /
+  40,000 / $0.0202).
+- **Urgency `high`: 35 of 54 found** (22 of 56 before), but 28 `medium` and 1 `low` item were now called `high` (5
+  before). Urgency accuracy **0.805** (0.818 before).
+- **`quality` precision 0.717** (0.695 before): a little better, still the weakest topic.
+- Topics micro F1 0.880 (0.885), macro F1 0.878 (0.889); `payment` precision 0.861 (0.943), `warranty` recall 0.871
+  (0.935).
+- **Errors 3:** two `missing_item` and one `duplicate_item`, all `normal` items; two of them were neighbours in one
+  batch (`OH-000512` missing, `OH-000513` answered twice): most likely the model wrote one id twice instead of two
+  ids. Here the
+  check refuses both entries; trusting either could have put one item's tags on the other.
+- **Injection 6 of 6 tagged,** no error.
+
+**The decision: `bedrock-3` stays, and goes to `test` (Szino).** It is a trade, not a clear win: the main target
+(finding high urgency) improved a lot, recall from 0.39 to 0.65, while precision for `high` fell from 0.81 to 0.55
+and overall urgency accuracy fell by 1.3 points. The reason to keep it: a missed urgent item (a double charge, a
+safety problem) costs more than a false alarm a person dismisses. The `quality` target moved only a little. Nothing
+was tuned after this; `test` was run once with `bedrock-3`.
+
+**Test, 500 items (`--split test --sample 500 --seed 2`, prompt `bedrock-3`): the final numbers.** From Szino's log
+(`/tmp/test500.log`). 50 of 50 calls `tool_use`, `textBlocks` 0; 97,236 input and 37,879 output tokens, **$0.0194**.
+One error (`missing_item`, a `normal` item); injection 5 of 5 tagged.
+
+| Measure (500 items each)              | dev, `bedrock-2` (baseline) | dev, `bedrock-3` (tuning) | **test, `bedrock-3` (final)** |
+| ------------------------------------- | --------------------------- | ------------------------- | ----------------------------- |
+| Topics micro F1                       | 0.885                       | 0.880                     | **0.886**                     |
+| Topics macro F1                       | 0.889                       | 0.878                     | **0.870**                     |
+| `quality` precision                   | 0.695                       | 0.717                     | **0.748**                     |
+| `customer_service` precision          | 0.786                       | 0.823                     | **0.785**                     |
+| `payment` precision                   | 0.943                       | 0.861                     | **0.744**                     |
+| `warranty` recall                     | 0.935                       | 0.871                     | **0.675**                     |
+| Sentiment accuracy                    | 0.898                       | 0.893                     | **0.904**                     |
+| Sentiment on `mismatch` (irony) items | 0.417 (12)                  | 0.500 (12)                | **0.727 (11)**                |
+| Urgency accuracy                      | 0.818                       | 0.805                     | **0.798**                     |
+| `high` recall                         | 0.39 (22/56)                | 0.65 (35/54)              | **0.64 (38/59)**              |
+| `high` precision                      | 0.81 (22/27)                | 0.55 (35/64)              | **0.58 (38/65)**              |
+| Item errors                           | 1                           | 3                         | **1**                         |
+| Injection items tagged / sent         | 6 / 6                       | 6 / 6                     | **5 / 5**                     |
+| Input / output tokens                 | 86,244 / 37,953             | 96,994 / 38,039           | **97,236 / 37,879**           |
+| Cost                                  | $0.0186                     | $0.0194                   | **$0.0194**                   |
+
+- **No sign of overfitting** (Szino's reading): `test` follows `dev` with `bedrock-3` on every main number (topics F1
+  0.886 against 0.880, sentiment 0.904 against 0.893, urgency 0.798 against 0.805, `high` recall 0.64 against 0.65).
+- **The numbers measure agreement with the generator's intent,** not absolute truth (A5a): the same generator wrote
+  both halves.
+
+**Known limits (final, `test`)**
+
+- **`quality` is still over-tagged:** precision 0.748 (recall 0.943). The sharper definition helped a little; the
+  model still adds it to complaints about something else.
+- **`payment` precision 0.744 and `warranty` recall 0.675 on `test`,** both worse than on `dev`. With 33 and 40 items
+  in support, a few items move these numbers a lot; they were not tuned and are the next targets, together with
+  `quality`.
+- **`high` urgency is found about two times in three, and about four in ten `high` tags are false alarms.** Many
+  `low` items are also called `medium` (49 on `test`). Urgency is the weakest dimension (0.798).
+- **Irony is measured on 11–12 items** per run (0.417, 0.500, 0.727): too few to say more than "often missed"; the one
+  sentence in the prompt was not meant to fix it.
+- **About 1 item in 300 comes back without its own entry** (`missing_item` or `duplicate_item`, 5 in 2,000 items
+  over the runs). The worker retries it on the next delivery; the check keeps a mixed-up entry from tagging the wrong
+  item.
+- **Injection:** 17 of 18 injection items were tagged across the four runs; the one failure was in the first run
+  (kind unknown), none after. Their urgency accuracy is low (0.33–0.67 on 5–6 items per run); too few items to tell
+  whether the injected orders cause it.
+
+**The total cost of the paid runs:** dev 50 about $0.0019, dev 500 `bedrock-2` $0.0186, dev 500 `bedrock-3` $0.0194,
+test 500 $0.0194: **about $0.059, 6 cents** (the Haiku 4.5 try: nothing). These are the eval's numbers at the
+assumed prices ($0.078 / $0.312); the real figure is to be checked in Cost Explorer.
 
 ### The code, with its comments
 

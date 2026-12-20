@@ -401,8 +401,13 @@ bad_sort` for relevance without a search.
 - **Committed after a failing full test run:** the command piped `pytest` into `tail`, so the failure did not stop the
   `git commit` after it. Nothing was pushed; the failure was investigated before going on, and the commit was amended.
 - **A flaky ElasticMQ test (from A5b) showed up:** about 1 run in 4 of `test_sqs.py`, with the old Region as well, and
-  in a test that runs no A6 code. A longer long poll did not fix it; the cause is not understood, so it is reported, not
-  patched by guessing.
+  in a test that runs no A6 code. Claude first only lengthened a long poll, which did not help, and reported it as not
+  understood. At Szino's request it was fixed at the end: the real cause was an empty receive read as "the message
+  moved to the dead-letter queue" when it only meant "still hidden". The tests now poll until a deadline.
+- **The same `| tail` mistake happened twice in A6;** Szino asked for a rule, now in `CLAUDE.md`: no piped check
+  output without `pipefail`, and a commit only after an explicit "all green".
+- **`bedrock-3` was a trade, not a clear win on dev:** `high` recall rose from 0.39 to 0.65, but `high` precision fell
+  from 0.81 to 0.55 and urgency accuracy by 1.3 points. Claude reported it that way; Szino decided to run `test`.
 - **Nova's JSON Schema subset is not fully documented:** its guide names only the top-level keywords. The schema was
   cut down to the plain keywords so it cannot be refused; whether Nova keeps the bounds now stated only in the prompt
   is shown by the paid runs (`parse_batch` fails an item that breaks one).
