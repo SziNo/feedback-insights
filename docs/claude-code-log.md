@@ -102,3 +102,6 @@ correct, and what went wrong. Short and honest.
     `required_status_checks` (`backend`, `image`, `lint`, each bound to GitHub Actions `15368`, strict).
 - The branch view (`/rules/branches/main`) lists the same four rules for `main`.
 - No test push was made.
+- Recording this, Claude Code piped the Prettier check into `tail`, which hid its exit code, so an unformatted log
+  was committed. CI's `lint` job failed and the new ruleset blocked the merge (`BLOCKED`), as it should. Fixed in the
+  next commit. Lesson: never pipe a check whose exit code matters.
