@@ -556,3 +556,79 @@ item `failed`, so after the threshold only really lost messages are left to re-s
 threshold at start.
 
 </details>
+
+## Phase A5b: the queue and the worker
+
+### 1. The dispatcher crashes after SQS accepted a message but before its commit. What happens to the item?
+
+<details>
+<summary>Answer</summary>
+
+It stays `new`, because the commit that would mark it `queued` never happened. The next round sends it again, so there
+are two messages for it. The first one is claimed and tagged; the second finds the item `done` and is simply deleted,
+without a provider call. A duplicate costs one extra message, never a lost item. That is why an item is marked only
+after its message was accepted, never before.
+
+</details>
+
+### 2. A message arrives for an item that is `processing`. When does the worker take it over, and when does it leave the message alone?
+
+<details>
+<summary>Answer</summary>
+
+It takes it over when the claim is at least `SQS_VISIBILITY_SECONDS` old: a message comes back only after its
+visibility timeout, so the worker that held it must have died. A younger claim means another worker is tagging it
+right now (a duplicate message): the message is neither deleted nor handed back, it returns after the visibility
+timeout and is then deleted as `done`. The claim is stamped with the time before the receive, so a redelivery is never
+mistaken for a live claim.
+
+</details>
+
+### 3. Why did two workers deadlock in the first compose run, and why is READ COMMITTED the right fix rather than a retry?
+
+<details>
+<summary>Answer</summary>
+
+Under REPEATABLE READ, deleting an item's AI topics locked the gap next to the searched range even when no row
+matched, and each worker then inserted into the gap the other had locked. A retry would only hide the symptom and
+spend a delivery. Every worker write is a single-row check-and-set (`WHERE status = 'processing' AND
+status_changed_at = :claimed`), so it needs no protection against phantom rows; READ COMMITTED locks only the rows
+themselves, and the deadlock cannot happen. A test proves that a second worker's write does not wait for the first.
+
+</details>
+
+### 4. Why does the recording queue in the tests not imitate visibility and redelivery?
+
+<details>
+<summary>Answer</summary>
+
+An imitation would test our idea of SQS, not SQS. The worker's database logic (claim, write, drain) is tested with a
+queue that only records what was sent, deleted and handed back; everything about the queue itself (visibility,
+receive counts, the move to the dead-letter queue, handing back, the redrive policy) runs against a real ElasticMQ.
+The recording queue lives in `tests/`, so no setting can start a real worker with it.
+
+</details>
+
+### 5. Why does the worker refuse to start when `SQS_MAX_RECEIVES` differs from the queue's `maxReceiveCount`?
+
+<details>
+<summary>Answer</summary>
+
+The stale threshold is only safe if it is longer than every delivery of a message: visibility × max receives. If the
+queue allowed more deliveries than the setting says, the dispatcher could send a second message while the first one
+can still arrive, and with Bedrock pay twice. Reading the redrive policy at start turns a silent drift between
+Terraform and the app's settings into a failed start. It costs one extra permission, `sqs:GetQueueAttributes`.
+
+</details>
+
+### 6. The `api` sends no message, yet imported items get tagged. Which process needs which SQS permission on the platform?
+
+<details>
+<summary>Answer</summary>
+
+Only the worker. Its dispatcher turns `new` items into messages, so the api's role needs no SQS permission at all.
+The worker's role needs, on the main queue, `SendMessage`, `ReceiveMessage`, `DeleteMessage`,
+`ChangeMessageVisibility` (handing back at shutdown) and `GetQueueAttributes` (the start check); on the dead-letter
+queue, `ReceiveMessage` and `DeleteMessage`.
+
+</details>

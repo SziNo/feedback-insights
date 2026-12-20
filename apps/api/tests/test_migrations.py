@@ -55,7 +55,7 @@ def test_upgrade_twice_changes_nothing(mysql_engine: Engine) -> None:
     migrate.upgrade(mysql_engine)
     migrate.upgrade(mysql_engine)
     with mysql_engine.connect() as conn:
-        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0003"
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0004"
 
 
 def test_topic_rows_equal_the_vocabulary(mysql_engine: Engine) -> None:
@@ -153,3 +153,11 @@ def test_feedback_text_has_a_fulltext_index(mysql_engine: Engine) -> None:
             )
         ).scalar()
     assert kind == "FULLTEXT"
+
+
+def test_downgrade_to_0003_removes_the_queue_state(mysql_engine: Engine) -> None:
+    migrate.upgrade(mysql_engine)
+    migrate.downgrade(mysql_engine, "0003")
+    columns = {c["name"] for c in inspect(mysql_engine).get_columns("feedback")}
+    assert not columns & {"status_changed_at", "last_error"}
+    migrate.upgrade(mysql_engine)

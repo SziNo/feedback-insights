@@ -9,7 +9,7 @@ from ipaddress import IPv4Network, IPv6Network, ip_network
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -107,3 +107,46 @@ class Settings(AiSettings):
             database=self.db_name,
             query={"charset": "utf8mb4"},
         )
+
+
+class WorkerSettings(Settings):
+    """The worker's settings: the database, the AI part, and the queues.
+
+    A class of its own so that only the worker needs the SQS variables: the api
+    never touches a queue (the worker's dispatcher sends the messages), so on the
+    platform the api's role has no SQS permission at all.
+    """
+
+    # Full queue URLs, as Terraform outputs them. Locally the ElasticMQ URLs; the
+    # endpoint itself comes from botocore's own AWS_ENDPOINT_URL_SQS variable.
+    sqs_queue_url: str = Field(min_length=1)
+    sqs_dlq_url: str = Field(min_length=1)
+    # Given to boto3 explicitly, so a missing region fails here, at start.
+    aws_region: str = Field(min_length=1)
+
+    # How long a received message stays hidden from other workers. Passed on
+    # every receive, so this value counts, not the queue's default. The whole
+    # batch (the provider call included) must finish within it.
+    sqs_visibility_seconds: int = Field(default=120, ge=10, le=12 * 3600)
+    # Deliveries before SQS moves a message to the dead-letter queue. Must equal
+    # the queue's maxReceiveCount; the worker checks that at start.
+    sqs_max_receives: int = Field(default=5, ge=1, le=1000)
+    # An item queued or processing for longer than this gets a new message. Must
+    # be longer than any message can live in the queue (see the validator).
+    queue_stale_minutes: int = Field(default=30, ge=1, le=7 * 24 * 60)
+    # How often the dispatcher looks for new items.
+    dispatch_interval_seconds: int = Field(default=5, ge=1, le=3600)
+
+    @model_validator(mode="after")
+    def _stale_after_last_delivery(self) -> WorkerSettings:
+        # While the first message can still be delivered, a second one only
+        # risks paying the provider twice. After the last delivery the message
+        # is in the dead-letter queue and the item becomes "failed", so a stuck
+        # item older than this has truly lost its message.
+        last_delivery = self.sqs_visibility_seconds * self.sqs_max_receives
+        if self.queue_stale_minutes * 60 <= last_delivery:
+            raise ValueError(
+                "QUEUE_STALE_MINUTES must be longer than"
+                f" SQS_VISIBILITY_SECONDS x SQS_MAX_RECEIVES ({last_delivery} s)"
+            )
+        return self

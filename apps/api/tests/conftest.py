@@ -28,7 +28,7 @@ from feedback_insights.auth import passwords
 from feedback_insights.auth.deps import get_now
 from feedback_insights.db import create_db_engine
 from feedback_insights.models import User
-from feedback_insights.settings import Settings
+from feedback_insights.settings import Settings, WorkerSettings
 from feedback_insights.vocabulary import Role
 
 # The base environment of a valid configuration; tests override single values.
@@ -56,9 +56,23 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
                 "IMPORT_",
                 "AI_",
                 "MASK_PII",
+                "SQS_",
+                "QUEUE_",
+                "DISPATCH_",
+                # Also the developer's AWS profile and keys: no test may reach
+                # real AWS by accident.
+                "AWS_",
             )
         ):
             monkeypatch.delenv(name)
+
+
+# The queue settings the worker needs on top of BASE_ENV.
+WORKER_ENV = {
+    "SQS_QUEUE_URL": "http://127.0.0.1:9324/000000000000/feedback",
+    "SQS_DLQ_URL": "http://127.0.0.1:9324/000000000000/feedback-dlq",
+    "AWS_REGION": "eu-central-1",
+}
 
 
 @pytest.fixture
@@ -67,6 +81,16 @@ def make_settings(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Settings]:
         for key, value in {**BASE_ENV, **overrides}.items():
             monkeypatch.setenv(key, value)
         return Settings()  # type: ignore[call-arg]
+
+    return _make
+
+
+@pytest.fixture
+def make_worker_settings(monkeypatch: pytest.MonkeyPatch) -> Callable[..., WorkerSettings]:
+    def _make(**overrides: str) -> WorkerSettings:
+        for key, value in {**BASE_ENV, **WORKER_ENV, **overrides}.items():
+            monkeypatch.setenv(key, value)
+        return WorkerSettings()  # type: ignore[call-arg]
 
     return _make
 
@@ -87,6 +111,30 @@ def mysql_env() -> dict[str, str]:
         "DB_USER": url.username or "",
         "DB_PASSWORD": url.password or "",
     }
+
+
+@pytest.fixture
+def sqs_endpoint(monkeypatch: pytest.MonkeyPatch) -> str:
+    """A real ElasticMQ for the queue behaviour (visibility, redelivery, the
+    dead-letter queue). Start one with:
+
+        docker run -d --name feedback-insights-test-elasticmq -p 9325:9324 \\
+          softwaremill/elasticmq-native:1.7.1
+        export TEST_SQS_ENDPOINT=http://127.0.0.1:9325
+    """
+    endpoint = os.environ.get("TEST_SQS_ENDPOINT")
+    if not endpoint:
+        if os.environ.get("CI"):
+            pytest.fail("TEST_SQS_ENDPOINT is not set in CI")
+        pytest.skip("TEST_SQS_ENDPOINT is not set (see tests/conftest.py)")
+    # botocore reads the endpoint itself, as in the image. ElasticMQ ignores the
+    # signature, but boto3 signs every request, so it needs some credentials:
+    # dummy ones, for the local queue only.
+    monkeypatch.setenv("AWS_ENDPOINT_URL_SQS", endpoint)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "local")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "local")
+    monkeypatch.setenv("AWS_REGION", "eu-central-1")
+    return endpoint
 
 
 def make_client(app: FastAPI, **kwargs: Any) -> TestClient:

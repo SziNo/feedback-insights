@@ -16,12 +16,16 @@ resemblance to a real company, brand or product is coincidental. The sample feed
 script in this repository, with built-in trends for the dashboard to find. No real customer data and no downloaded
 dataset is used. The files, their columns and the trends: [`apps/api/sample-data/`](apps/api/sample-data/README.md).
 
-## Architecture (planned)
+## Architecture
 
 ```text
-import / new item → MySQL (status: new) → SQS message (item ids) → worker → AI provider (tags) → MySQL (status: done)
-                                                                          ↘ failed too many times → DLQ, status: failed
+import → MySQL (status: new) → the worker's dispatcher → SQS (one message per item) → worker → AI provider (tags)
+                                                                                     → MySQL (status: done)
+                                     a message that fails every delivery → DLQ → the worker's drain → status: failed
 ```
+
+The API never touches the queue: the worker's dispatcher sends a message for every new item (the `new` status is the
+outbox). The frontend (A8) and the Bedrock provider (A6) are still to come.
 
 | Part     | Choice                                                                                        |
 | -------- | --------------------------------------------------------------------------------------------- |
@@ -37,42 +41,43 @@ Kubernetes manifests, deploy) will live in a separate repository made from that 
 
 ## Phases
 
-| Phase | What                                                                      | Status                   |
-| ----- | ------------------------------------------------------------------------- | ------------------------ |
-| A0    | the repository, rules and docs                                            | done                     |
-| A1    | backend skeleton, minimal CI, branch ruleset                              | done                     |
-| A2    | data model, migrations, the data generator                                | done                     |
-| A3    | login and the two roles (admin, analyst)                                  | done                     |
-| A4    | import, list with filters, full-text search, export                       | done                     |
-| A5    | the provider interface, the `fake` provider, masking, queue, worker, eval | half: A5a (no queue yet) |
-| A6    | the `bedrock` provider                                                    |                          |
-| A7    | human corrections, reprocessing, the weekly digest                        |                          |
-| A8    | the frontend                                                              |                          |
-| A9    | the full `docker compose`, Dependabot                                     |                          |
-| (A10) | optional: natural-language filter                                         |                          |
+| Phase | What                                                                      | Status          |
+| ----- | ------------------------------------------------------------------------- | --------------- |
+| A0    | the repository, rules and docs                                            | done            |
+| A1    | backend skeleton, minimal CI, branch ruleset                              | done            |
+| A2    | data model, migrations, the data generator                                | done            |
+| A3    | login and the two roles (admin, analyst)                                  | done            |
+| A4    | import, list with filters, full-text search, export                       | done            |
+| A5    | the provider interface, the `fake` provider, masking, queue, worker, eval | done (A5a, A5b) |
+| A6    | the `bedrock` provider                                                    |                 |
+| A7    | human corrections, reprocessing, the weekly digest                        |                 |
+| A8    | the frontend                                                              |                 |
+| A9    | the full `docker compose`, Dependabot                                     |                 |
+| (A10) | optional: natural-language filter                                         |                 |
 
 ## Run it locally
 
 ```bash
 cp .env.example .env        # then change the passwords
-docker compose up --build   # MySQL 9.7, the migration, then the API on localhost:8080
+docker compose up --build   # MySQL 9.7, ElasticMQ, the migration, the API (:8080) and the worker (:8081)
 curl localhost:8080/readyz
 docker compose run --rm migrate create-admin --username admin   # the first admin; asks for a password
 docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate import-csv /data/feedback.csv   # 4,000 sample items
+curl -s localhost:8081/metrics | grep worker_items_total   # the worker tags them, about a minute with the fake provider
 ```
 
-How to run the API without Docker, the settings and the tests: [`apps/api/README.md`](apps/api/README.md).
+How to run the API and the worker without Docker, the settings and the tests: [`apps/api/README.md`](apps/api/README.md).
 
 ## CI
 
 Every pull request runs three checks, which the `main` branch ruleset requires
 ([`.github/rulesets/main.json`](.github/rulesets/main.json)):
 
-| Check     | What                                                                                     |
-| --------- | ---------------------------------------------------------------------------------------- |
-| `backend` | ruff, mypy (strict), pytest against MySQL 9.7                                            |
-| `image`   | builds the image and smoke-tests it (read-only, UID 10001, JSON logs, graceful shutdown) |
-| `lint`    | actionlint, zizmor, Prettier                                                             |
+| Check     | What                                                                                               |
+| --------- | -------------------------------------------------------------------------------------------------- |
+| `backend` | ruff, mypy (strict), pytest against MySQL 9.7 and ElasticMQ                                        |
+| `image`   | builds the image and smoke-tests the api and the worker (read-only, UID 10001, JSON logs, SIGTERM) |
+| `lint`    | actionlint, zizmor, Prettier                                                                       |
 
 ## Documentation
 

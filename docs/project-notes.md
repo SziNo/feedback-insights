@@ -6871,3 +6871,1369 @@ def run_eval(data_dir: Path, sample: int | None, seed: int) -> None:
     # The report on stdout as one JSON object, like import-csv's.
     print(json.dumps({"sample": sample, "seed": seed, **report}))
 ```
+
+## Phase A5b: migration 0004, SQS (ElasticMQ), the worker, idempotency, the dead-letter queue
+
+The second half of A5. A5a built the tagging (`tag_items`, the fake provider, masking, the eval); A5b connects it to
+the database through a queue. The decisions recorded at the end of A5a ("Decided now, built in A5b") are all built
+here, with their tests.
+
+### What was built
+
+- **Migration `0004`:** two columns on `feedback`: `status_changed_at` (set on every status change) and `last_error`
+  (a short reason, never the text).
+- **A new package `queue/`:** `base.py` (the `Queue` interface the worker uses, `Message`, `QueueError`) and `sqs.py`
+  (`SqsQueue` on boto3, the client's timeouts, the redrive-policy check).
+- **A new package `worker/`:** `message.py` (the message body), `dispatch.py` (the outbox and the stale sweep),
+  `process.py` (claim, tag, write), `drain.py` (the dead-letter queue), `loop.py` (the loop, shutdown, backoff),
+  `health.py` (`/healthz`, `/readyz`, `/metrics` on port 8080).
+- **One command:** `feedback-insights worker`.
+- **Seven settings** in a new `WorkerSettings` class: `SQS_QUEUE_URL`, `SQS_DLQ_URL`, `AWS_REGION`,
+  `SQS_VISIBILITY_SECONDS` (120), `SQS_MAX_RECEIVES` (5), `QUEUE_STALE_MINUTES` (30), `DISPATCH_INTERVAL_SECONDS` (5).
+- **Six metrics:** `worker_items_total`, `worker_batch_duration_seconds`, `provider_call_duration_seconds`,
+  `dispatcher_items_total`, `queue_errors_total`, `worker_loop_errors_total`.
+- **Compose:** an `elasticmq` service (config `compose/elasticmq.conf`: the main queue and its dead-letter queue,
+  `maxReceiveCount = 5`) and a `worker` service (health on `127.0.0.1:8081`).
+- **CI:** an ElasticMQ service container in the `backend` job; the image smoke test now starts the worker too.
+- **Two new dependencies:** `boto3` (runtime; Bedrock needs it in A6 too) and `types-boto3[sqs]` (dev, for strict mypy).
+
+### Why: the decisions
+
+**One item per message**
+
+- **The body is `{"feedbackId": 123}`, one item per message; the worker receives up to 10 and tags them in one provider
+  call.** A failed item fails alone: its message is simply not deleted and comes back. The dispatcher sends with
+  `SendMessageBatch` (10 per call), so the number of calls is the same as with batched ids. **Rejected:** a message per
+  batch of ids (one bad item would force sending the nine good ones again, or bookkeeping of partial success).
+
+**The outbox (the dispatcher, Szino's choice in A5a)**
+
+- **The `new` status is the outbox.** The import only writes rows; the dispatcher, in the worker, picks `new` items
+  with `SELECT ... ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED`, sends their messages, marks them `queued`, commits. A
+  crash between the send and the commit leaves the items `new`: they are sent again (a duplicate, which the claim
+  handles), never lost.
+- **It stops at the first failing send** and marks only what SQS accepted. The rows stay locked while it sends, so a
+  struggling queue must not keep them locked any longer (with the client's timeouts: at most about 25 seconds).
+- **The stale sweep:** items in `queued` or `processing` for longer than `QUEUE_STALE_MINUTES` get a new message. The
+  settings refuse to start unless `QUEUE_STALE_MINUTES × 60 > SQS_VISIBILITY_SECONDS × SQS_MAX_RECEIVES` (Szino's
+  addition), so by then the first message is surely gone. Equal is refused too: the last delivery may still be running.
+- **The pace:** at most 500 items per `DISPATCH_INTERVAL_SECONDS`, about 100 per second per worker. A backlog waits in
+  the database, not in the queue. With Bedrock, where tagging is the slow part, a short queue also keeps messages from
+  waiting long (the known limit Szino named in A5a: the stale formula counts deliveries, not waiting time).
+
+**The claim (idempotency)**
+
+- **The item's row decides, never the message.** The claim locks the rows of a batch (`SELECT ... FOR UPDATE`),
+  decides item by item, marks the claimable ones `processing`, commits. No transaction is open while the provider runs.
+
+  | The item is ...                                   | The worker ...                                                   |
+  | ------------------------------------------------- | ---------------------------------------------------------------- |
+  | `queued`                                          | claims and tags it                                               |
+  | `processing`, claimed at least the visibility ago | takes it over: the holder's message became visible, so it died   |
+  | `processing`, claimed more recently               | leaves the message (not deleted, not handed back); it comes back |
+  | `done`, `failed`, `new`, reviewed, or deleted     | deletes the message: nothing to do                               |
+
+- **The write checks that the claim is still ours:** `WHERE status = 'processing' AND status_changed_at = :claimed AND
+human_reviewed = false`. A person's review made while the provider runs wins; a worker that lost its claim writes
+  nothing. **Rejected:** a separate `claimed_by` column (the claim time already identifies the claim).
+- **The claim time is the time before the receive**, not the time of the claim. A redelivery comes at least the
+  visibility timeout after the receive, so with `<=` (and whole seconds) it always finds the claim dead. The first
+  version stamped the claim a moment after the receive; in the compose run the first redelivery found the claim a
+  fraction of a second too young, and one delivery of five was wasted.
+- **AI topics are replaced, a person's are never touched;** a topic a person already set is not added again by the AI
+  (the primary key would refuse it anyway).
+- **An item error (or a failed provider call) puts the item back to `queued` with `last_error`;** its message stays.
+  **Rejected:** a custom backoff with `ChangeMessageVisibility` (it would break the visibility × receives formula the
+  stale threshold rests on). Throttling backoff belongs to the Bedrock provider (A6).
+
+**READ COMMITTED for every worker transaction**
+
+- **The first two-worker compose run deadlocked.** Under MySQL's default REPEATABLE READ,
+  `DELETE FROM feedback_topic WHERE feedback_id = ? AND source = 'ai'` locks the gap after the searched range even when
+  it finds no row; two workers writing different items then each inserted into the gap the other had locked. 40 items
+  were rolled back and stayed `processing` (and healed by design after the visibility timeout). Every worker write is a
+  single-row check-and-set, so READ COMMITTED, which locks only the rows themselves, is enough: `db.begin_read_committed`.
+  A test holds one write open and checks that a second worker's write does not wait; it fails without the fix.
+
+**The dead-letter drain**
+
+- **Only `queued` and `processing` items that no person reviewed become `failed`** (Szino's addition): an old message
+  must not spoil an item that is `done` or reviewed. With tests for each case.
+- **The drain runs before the dispatcher** in each round. After a long outage, items whose message reached the
+  dead-letter queue become `failed` before the stale sweep could take them for stuck ones and send them again.
+
+**The SQS client**
+
+- **Short timeouts, two attempts** (Szino's addition): connect 2 s, read 10 s (above the 5 s long poll). A test against
+  an unreachable endpoint checks that a send fails in under 10 seconds.
+- **The endpoint is not our setting:** botocore reads `AWS_ENDPOINT_URL_SQS` itself, so ElasticMQ and AWS take the same
+  code path. **Credentials only from the default chain.** ElasticMQ ignores the signature, but boto3 signs every
+  request; compose (and the tests) set **dummy** `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` values for the local queue
+  only, commented as such. The app code never reads a key.
+- **`VisibilityTimeout` is passed on every receive,** so `SQS_VISIBILITY_SECONDS` counts, not the queue's default.
+- **The start check (Szino's choice in the A5b plan):** the worker reads the main queue's redrive policy and refuses to
+  start if there is none or its `maxReceiveCount` differs from `SQS_MAX_RECEIVES`. It costs one more permission,
+  `sqs:GetQueueAttributes`.
+
+**The loop, health and shutdown**
+
+- **One thread:** drain (every 30 s), dispatch (every `DISPATCH_INTERVAL_SECONDS`), receive (5 s long poll), process.
+  **Rejected:** separate threads for the dispatcher and the drain (shared state and locks for nothing at this scale).
+- **`/healthz` follows the loop's heartbeat:** a round started within `SQS_VISIBILITY_SECONDS` + 60 s (a round can
+  take as long as one batch may). A database outage does not fail it, because the loop keeps going round with backoff;
+  `/readyz` shows the database. The server is the standard library's `ThreadingHTTPServer` in a daemon thread.
+  **Rejected:** FastAPI/uvicorn for three routes; `prometheus_client.start_http_server` (no health routes).
+- **SIGTERM** sets an event: the batch in hand is finished, messages received after the signal are handed back
+  (`ChangeMessageVisibility` 0), the loop ends. The smoke test sends SIGTERM while the database hangs: the worker exits
+  0 after about 8 seconds.
+- **Any error in a round** (database, queue, or a bug one item triggers) is logged and counted, and the loop waits 1,
+  2, 4 ... up to 30 seconds. A bad item's message comes back and ends in the dead-letter queue instead of
+  crash-looping the pod.
+
+**Tests: the real queue where the queue matters (Szino's request during A5b)**
+
+- **The recording queue lives in `tests/`,** not in the package: no setting can start a worker with it. It records what
+  the worker sent, deleted and handed back, and hands it the messages a test gives it. It does not imitate SQS: no
+  visibility, no redelivery, no dead-letter queue.
+- **Everything about the queue's behaviour runs against a real ElasticMQ** (`test_sqs.py`, marker `sqs`,
+  `TEST_SQS_ENDPOINT`): visibility, redelivery with a higher receive count, the move to the dead-letter queue after
+  `maxReceiveCount`, handing back with visibility 0, the redrive check, and two end-to-end runs with MySQL (15 items
+  from `new` to `done`; an item that always fails ending as `failed` through the dead-letter queue). Without the
+  variable they are skipped locally; in CI they fail.
+
+**The index (a correction during the phase)**
+
+- **The plan replaced the index on `status` with `(status, status_changed_at)`.** The two-dispatcher test failed: with
+  the composite index MySQL sorted all `new` rows and locked every one of them, so the second dispatcher found nothing.
+  The index on `status` alone is really `(status, id)` in InnoDB, which serves `ORDER BY id LIMIT n` and locks only n
+  rows. `EXPLAIN` on 4,000 rows showed that the stuck-items query uses it too (the `queued`/`processing` range holds
+  only the items in flight), so `0004` adds no index at all.
+
+**For the platform phase: the permissions** (updated from A5a)
+
+- The worker's Pod Identity role, on the main queue: `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage`,
+  `sqs:ChangeMessageVisibility`, and now also `sqs:GetQueueAttributes` (the start check); on the dead-letter queue:
+  `sqs:ReceiveMessage`, `sqs:DeleteMessage`. The api's role: no SQS permission.
+- Terraform must create the main queue with a redrive policy whose `maxReceiveCount` equals the worker's
+  `SQS_MAX_RECEIVES`, or the worker does not start.
+
+### How it works
+
+```text
+import → feedback (new)
+worker round:  drain DLQ → failed  |  dispatch new/stale → SQS, queued  |  receive ≤10 → claim (processing)
+               → tag_items (one provider call) → write (done) or back to queued → delete the done messages
+```
+
+The claim's rule, from `worker/process.py`:
+
+```python
+def _claimable(row: RowMapping, dead_before: datetime) -> bool:
+    if row["human_reviewed"]:
+        return False
+    if row["status"] == "queued":
+        return True
+    if row["status"] == "processing":
+        changed: datetime | None = row["status_changed_at"]
+        return changed is None or changed <= dead_before
+    return False
+```
+
+Run it:
+
+```bash
+docker compose up --build
+docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate import-csv /data/feedback.csv
+curl -s localhost:8081/metrics | grep worker_items_total
+```
+
+### Results
+
+- **Tests:** 381 (316 in A5a): 191 without any service, 179 against MySQL 9.7, 9 against ElasticMQ, 2 against both;
+  about 45 seconds locally (about 11 of them are real visibility timeouts in `test_sqs.py`). New: 7 dispatcher, 22
+  processing, 7 drain, 8 loop and health, 11 ElasticMQ, 9 settings, 1 migration test.
+- **Mutations:** each of these broke at least one test: the claim ignoring `human_reviewed`; the write without the
+  claim check; the drain without its status filter; every `processing` claim taken over; the dispatcher sending no
+  new items; the worker transactions without READ COMMITTED; `<` instead of `<=` for a dead claim.
+- **Checks:** ruff, ruff format and mypy (strict, 90 files) clean; actionlint clean; zizmor clean (locally with
+  `--offline`; CI runs it online); Prettier clean.
+- **Image:** 339 MB (278 MB in A5a): boto3 and botocore add about 60 MB, most of it botocore's data files for every
+  AWS service. The smoke test passed for the api and the worker.
+- **Compose, the whole sample:** 4,000 items from `new` to `done` in about 55 seconds with one worker (the dispatcher's
+  pace, 500 per 5 seconds). With two workers, and a SIGTERM to one of them after 12 seconds (it was restarted 6 seconds
+  later): 1,769 + 2,231 = exactly 4,000 items tagged, none twice, no warning or error in either log.
+- **Not run:** the worker outside Docker against the compose ElasticMQ (`uv run ... worker`); the same code ran in the
+  image and in the tests.
+
+### The code, with its comments
+
+The tests are not copied here; they are in `apps/api/tests/` (`test_worker_dispatch.py`, `test_worker_process.py`,
+`test_worker_drain.py`, `test_worker_loop.py`, `test_sqs.py`, and the recording queue `memory_queue.py`), and each
+test's name says what it proves. The settings, database and CLI changes are shown at the end, as excerpts.
+
+`apps/api/src/feedback_insights/migrations/versions/0004_queue_state.py`:
+
+```python
+"""The queue state of an item: when its status last changed, and why it failed.
+
+Revision ID: 0004
+Revises: 0003
+Create Date: 2026-12-20
+
+- feedback.status_changed_at: set on every status change. The worker uses it to
+  tell a dead claim from a live one, and the dispatcher to find items whose
+  message can no longer arrive;
+- feedback.last_error: a short reason (field names, never the text) for the last
+  failed attempt.
+
+No new index. The index on status serves both dispatcher queries: InnoDB appends
+the primary key to it, so it is really (status, id), and `WHERE status = 'new'
+ORDER BY id LIMIT n FOR UPDATE SKIP LOCKED` reads, and locks, only n rows. The
+stuck-items query reads the `queued` and `processing` range, which holds only the
+items in flight. (A first version replaced the index with (status,
+status_changed_at); MySQL then sorted all new rows and locked every one of them,
+so a second worker found nothing to send. A test caught it.)
+"""
+
+from collections.abc import Sequence
+
+import sqlalchemy as sa
+from alembic import op
+
+revision: str = "0004"
+down_revision: str | None = "0003"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+
+def upgrade() -> None:
+    op.add_column("feedback", sa.Column("status_changed_at", sa.DateTime(), nullable=True))
+    op.add_column("feedback", sa.Column("last_error", sa.String(length=255), nullable=True))
+
+
+def downgrade() -> None:
+    op.drop_column("feedback", "last_error")
+    op.drop_column("feedback", "status_changed_at")
+```
+
+`apps/api/src/feedback_insights/queue/base.py`:
+
+```python
+"""What the worker needs from a queue, and nothing more.
+
+The worker code depends on this interface, not on boto3. The only implementation
+that runs in the image is SqsQueue (sqs.py); the tests add a recording queue of
+their own (tests/memory_queue.py) for the database logic, and test the real
+queue behaviour (visibility, redelivery, the dead-letter queue) against ElasticMQ.
+"""
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Protocol
+
+# SQS's limit for one batch call (send, delete, change visibility) and for one
+# receive.
+MAX_BATCH = 10
+
+
+class QueueError(Exception):
+    """A call to the queue failed as a whole (unreachable, refused, timed out)."""
+
+    def __init__(self, operation: str, reason: str) -> None:
+        super().__init__(f"{operation} failed: {reason}")
+        # The SQS operation, for the queue_errors_total label.
+        self.operation = operation
+
+
+@dataclass(frozen=True)
+class Message:
+    body: str
+    # The handle for deleting this delivery or handing it back.
+    receipt: str
+    # How many times SQS has delivered the message, this time included.
+    receive_count: int
+
+
+class Queue(Protocol):
+    @property
+    def name(self) -> str:
+        """For logs and metrics; never the full URL (it holds the account id)."""
+        ...
+
+    def send_batch(self, entries: Mapping[str, str]) -> set[str]:
+        """Send at most MAX_BATCH messages (entry id -> body). Returns the entry ids
+        SQS accepted; the others were refused one by one. Raises QueueError when
+        the call itself failed."""
+        ...
+
+    def receive(
+        self, max_messages: int, wait_seconds: int, visibility_seconds: int
+    ) -> list[Message]:
+        """Wait at most wait_seconds for up to max_messages messages, and hide them
+        from other consumers for visibility_seconds."""
+        ...
+
+    def delete(self, messages: Sequence[Message]) -> None:
+        """Delete handled messages. A delete that fails only means the message
+        comes back once more, which the worker's idempotency handles."""
+        ...
+
+    def release(self, messages: Sequence[Message]) -> None:
+        """Hand unstarted messages back at once (visibility 0), at shutdown."""
+        ...
+```
+
+`apps/api/src/feedback_insights/queue/sqs.py`:
+
+```python
+"""The queue on Amazon SQS (locally ElasticMQ, which speaks the same API).
+
+Credentials come only from boto3's default chain (Pod Identity on the platform).
+The endpoint is not a setting of ours: botocore reads AWS_ENDPOINT_URL_SQS itself,
+so the local and the AWS runs take exactly the same code path.
+"""
+
+import json
+import logging
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
+
+from feedback_insights.queue.base import MAX_BATCH, Message, QueueError
+
+if TYPE_CHECKING:
+    from types_boto3_sqs.client import SQSClient
+else:
+    SQSClient = object
+
+logger = logging.getLogger("queue")
+
+# Short timeouts and few retries: the dispatcher holds row locks on the items it
+# is sending, so a slow SQS must fail fast instead of keeping them locked. The
+# read timeout must stay above the receive's long poll (5 s, see worker/loop.py).
+CLIENT_CONFIG = Config(
+    connect_timeout=2,
+    read_timeout=10,
+    retries={"max_attempts": 2, "mode": "standard"},
+)
+
+
+def make_sqs_client(region: str) -> SQSClient:
+    return boto3.client("sqs", region_name=region, config=CLIENT_CONFIG)
+
+
+def queue_name(url: str) -> str:
+    return url.rstrip("/").rsplit("/", 1)[-1]
+
+
+def max_receive_count(client: SQSClient, url: str) -> int | None:
+    """The queue's maxReceiveCount from its redrive policy; None without one."""
+    try:
+        attributes = client.get_queue_attributes(QueueUrl=url, AttributeNames=["RedrivePolicy"])
+    except (BotoCoreError, ClientError) as exc:
+        raise QueueError("get_queue_attributes", type(exc).__name__) from exc
+    policy = attributes.get("Attributes", {}).get("RedrivePolicy")
+    if not policy:
+        return None
+    # SQS returns the count as a number, some versions as a string.
+    return int(json.loads(policy)["maxReceiveCount"])
+
+
+class SqsQueue:
+    def __init__(self, client: SQSClient, url: str) -> None:
+        self._client = client
+        self._url = url
+        self.name = queue_name(url)
+
+    def send_batch(self, entries: Mapping[str, str]) -> set[str]:
+        if not entries:
+            return set()
+        if len(entries) > MAX_BATCH:
+            raise ValueError(f"at most {MAX_BATCH} messages per call")
+        try:
+            response = self._client.send_message_batch(
+                QueueUrl=self._url,
+                Entries=[{"Id": key, "MessageBody": body} for key, body in entries.items()],
+            )
+        except (BotoCoreError, ClientError) as exc:
+            raise QueueError("send_message_batch", type(exc).__name__) from exc
+        failed = response.get("Failed", [])
+        if failed:
+            logger.warning(
+                "messages refused",
+                extra={"queue": self.name, "codes": sorted({f["Code"] for f in failed})},
+            )
+        return {entry["Id"] for entry in response.get("Successful", [])}
+
+    def receive(
+        self, max_messages: int, wait_seconds: int, visibility_seconds: int
+    ) -> list[Message]:
+        try:
+            response = self._client.receive_message(
+                QueueUrl=self._url,
+                MaxNumberOfMessages=min(max_messages, MAX_BATCH),
+                WaitTimeSeconds=wait_seconds,
+                # Given on every receive, so the worker's setting counts and not
+                # whatever default the queue was created with.
+                VisibilityTimeout=visibility_seconds,
+                MessageSystemAttributeNames=["ApproximateReceiveCount"],
+            )
+        except (BotoCoreError, ClientError) as exc:
+            raise QueueError("receive_message", type(exc).__name__) from exc
+        return [
+            Message(
+                body=m["Body"],
+                receipt=m["ReceiptHandle"],
+                receive_count=int(m.get("Attributes", {}).get("ApproximateReceiveCount", "1")),
+            )
+            for m in response.get("Messages", [])
+        ]
+
+    def delete(self, messages: Sequence[Message]) -> None:
+        for start in range(0, len(messages), MAX_BATCH):
+            chunk = messages[start : start + MAX_BATCH]
+            try:
+                response = self._client.delete_message_batch(
+                    QueueUrl=self._url,
+                    Entries=[
+                        {"Id": str(i), "ReceiptHandle": m.receipt} for i, m in enumerate(chunk)
+                    ],
+                )
+            except (BotoCoreError, ClientError) as exc:
+                raise QueueError("delete_message_batch", type(exc).__name__) from exc
+            if response.get("Failed"):
+                # The message comes back once more and is then deleted as done.
+                logger.warning(
+                    "messages not deleted",
+                    extra={"queue": self.name, "count": len(response["Failed"])},
+                )
+
+    def release(self, messages: Sequence[Message]) -> None:
+        for start in range(0, len(messages), MAX_BATCH):
+            chunk = messages[start : start + MAX_BATCH]
+            try:
+                self._client.change_message_visibility_batch(
+                    QueueUrl=self._url,
+                    Entries=[
+                        {"Id": str(i), "ReceiptHandle": m.receipt, "VisibilityTimeout": 0}
+                        for i, m in enumerate(chunk)
+                    ],
+                )
+            except (BotoCoreError, ClientError) as exc:
+                raise QueueError("change_message_visibility_batch", type(exc).__name__) from exc
+```
+
+`apps/api/src/feedback_insights/worker/message.py`:
+
+```python
+"""The body of a queue message: one feedback item's database id.
+
+One item per message, so a failed item fails alone: its message is simply not
+deleted and comes back, while the nine others of the same batch are done. The
+worker still tags up to ten at once, because it receives up to ten messages.
+"""
+
+import json
+
+
+def encode(feedback_id: int) -> str:
+    return json.dumps({"feedbackId": feedback_id})
+
+
+def decode(body: str) -> int | None:
+    """The item id, or None for a body that is not ours."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    value = data.get("feedbackId") if isinstance(data, dict) else None
+    # bool is an int in Python; {"feedbackId": true} is not an id.
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+```
+
+`apps/api/src/feedback_insights/worker/dispatch.py`:
+
+```python
+"""The dispatcher: a queue message for every new item.
+
+The `new` status is the outbox. An import only writes rows; the dispatcher, which
+runs in the worker, picks new items, sends their messages and marks them `queued`
+in one transaction:
+
+- `FOR UPDATE SKIP LOCKED`: several workers never pick the same item, and none
+  waits for another;
+- a crash between the send and the commit leaves the items `new`, so they are sent
+  again: a duplicate message, which the worker's claim handles. A message is never
+  lost, because an item is marked only after its message was accepted.
+
+It also re-sends items stuck in `queued` or `processing` for longer than
+QUEUE_STALE_MINUTES. The settings make that threshold longer than a message can
+be delivered (visibility x max receives), so a stuck item's message is surely
+gone: deleted by mistake, or in the dead-letter queue.
+"""
+
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from sqlalchemy import Connection, Engine, bindparam, text
+
+from feedback_insights.db import begin_read_committed
+from feedback_insights.metrics import DISPATCHED_ITEMS, QUEUE_ERRORS
+from feedback_insights.queue.base import MAX_BATCH, Queue, QueueError
+from feedback_insights.worker import message
+
+logger = logging.getLogger("dispatcher")
+
+# Items per round. Small enough that one round's locks are short-lived, large
+# enough to keep the queue fed (an import of 4,000 items takes 8 rounds).
+DISPATCH_LIMIT = 500
+
+# Both queries use the index on status, which InnoDB keeps as (status, id): the
+# new-items query reads and locks only the rows it returns, the stuck-items query
+# only the items in flight. ORDER BY id: the oldest items go first. (Checked with
+# EXPLAIN on 4,000 rows; see migration 0004.)
+_PICK_STALE = text(
+    "SELECT id FROM feedback"
+    " WHERE status IN ('queued', 'processing') AND status_changed_at < :stale_before"
+    " AND human_reviewed = false"
+    " ORDER BY id LIMIT :limit FOR UPDATE SKIP LOCKED"
+)
+_PICK_NEW = text(
+    "SELECT id FROM feedback WHERE status = 'new' ORDER BY id LIMIT :limit FOR UPDATE SKIP LOCKED"
+)
+_MARK_QUEUED = text(
+    "UPDATE feedback SET status = 'queued', status_changed_at = :now WHERE id IN :ids"
+).bindparams(bindparam("ids", expanding=True))
+
+
+@dataclass
+class DispatchResult:
+    new: int = 0
+    stale: int = 0
+    # Picked but not sent (the queue refused or failed); picked up next round.
+    unsent: int = 0
+
+
+def _pick(
+    conn: Connection, now: datetime, stale_minutes: int, limit: int
+) -> tuple[list[int], set[int]]:
+    stale_before = now - timedelta(minutes=stale_minutes)
+    stale = list(
+        conn.execute(_PICK_STALE, {"stale_before": stale_before, "limit": limit}).scalars()
+    )
+    new: list[int] = []
+    if len(stale) < limit:
+        new = list(conn.execute(_PICK_NEW, {"limit": limit - len(stale)}).scalars())
+    return stale + new, set(stale)
+
+
+def dispatch(
+    engine: Engine,
+    queue: Queue,
+    *,
+    now: datetime,
+    stale_minutes: int,
+    limit: int = DISPATCH_LIMIT,
+) -> DispatchResult:
+    result = DispatchResult()
+    # READ COMMITTED: no gap locks, so an import inserting new rows is never
+    # blocked by a dispatcher holding the end of the "new" range.
+    with begin_read_committed(engine) as conn:
+        ids, stale = _pick(conn, now, stale_minutes, limit)
+        sent: list[int] = []
+        for start in range(0, len(ids), MAX_BATCH):
+            chunk = ids[start : start + MAX_BATCH]
+            try:
+                accepted = queue.send_batch({str(i): message.encode(i) for i in chunk})
+            except QueueError as exc:
+                # Stop at the first failing call: the rows stay locked while we
+                # send, so a struggling queue must not hold them any longer.
+                # What was sent is marked; the rest stays for the next round.
+                QUEUE_ERRORS.labels(exc.operation).inc()
+                logger.warning("send failed", extra={"queue": queue.name, "error": str(exc)})
+                break
+            sent.extend(i for i in chunk if str(i) in accepted)
+        if sent:
+            conn.execute(_MARK_QUEUED, {"now": now, "ids": sent})
+    result.stale = sum(1 for i in sent if i in stale)
+    result.new = len(sent) - result.stale
+    result.unsent = len(ids) - len(sent)
+    DISPATCHED_ITEMS.labels("new").inc(result.new)
+    DISPATCHED_ITEMS.labels("stale").inc(result.stale)
+    if ids:
+        logger.info(
+            "dispatched",
+            extra={"new": result.new, "stale": result.stale, "unsent": result.unsent},
+        )
+    return result
+```
+
+`apps/api/src/feedback_insights/worker/process.py`:
+
+```python
+"""Processing one received batch: claim the items, tag them, write the tags.
+
+SQS delivers a message at least once, so the same item can arrive twice, even at
+two workers at the same time. The item's row decides what happens, never the
+message:
+
+- `queued` -> claimed (`processing`), tagged, written (`done`);
+- `processing` with a claim at least the visibility timeout old -> the worker
+  that held it died (its message became visible again), so it is claimed anew;
+- `processing` with a fresh claim -> another worker is on it right now: the message
+  is left alone and comes back after the visibility timeout, by then as `done`;
+- `done`, `failed`, `new`, reviewed by a person, or deleted -> nothing to do, the
+  message is deleted.
+
+No transaction is open while the provider runs: the claim commits first, and the
+write checks that the claim is still ours (same status, same claim time) before it
+changes anything. A person's correction made meanwhile (human_reviewed) wins.
+"""
+
+import logging
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from decimal import Decimal
+
+from sqlalchemy import Connection, Engine, RowMapping, bindparam, text
+
+from feedback_insights.ai.provider import Provider, tag_items
+from feedback_insights.ai.schema import BatchResult, ItemIn, Tags
+from feedback_insights.db import begin_read_committed
+from feedback_insights.metrics import PROVIDER_CALL_DURATION, WORKER_BATCH_DURATION, WORKER_ITEMS
+from feedback_insights.queue.base import Message, Queue
+from feedback_insights.worker import message as message_body
+
+logger = logging.getLogger("worker")
+
+# The last_error column is VARCHAR(255).
+ERROR_MAX_CHARS = 255
+
+_LOCK_ITEMS = text(
+    "SELECT id, status, status_changed_at, human_reviewed, text, channel, product"
+    " FROM feedback WHERE id IN :ids FOR UPDATE"
+).bindparams(bindparam("ids", expanding=True))
+_CLAIM = text(
+    "UPDATE feedback SET status = 'processing', status_changed_at = :now WHERE id IN :ids"
+).bindparams(bindparam("ids", expanding=True))
+# Both writes apply only while the claim is ours: same status, same claim time,
+# and no person reviewed the item meanwhile.
+_WRITE_DONE = text(
+    "UPDATE feedback SET status = 'done', status_changed_at = :now, sentiment = :sentiment,"
+    " sentiment_score = :score, urgency = :urgency, summary = :summary, processed_at = :now,"
+    " model_id = :model_id, prompt_version = :prompt_version, last_error = NULL"
+    " WHERE id = :id AND status = 'processing' AND status_changed_at = :claimed"
+    " AND human_reviewed = false"
+)
+_WRITE_RETRY = text(
+    "UPDATE feedback SET status = 'queued', status_changed_at = :now, last_error = :error"
+    " WHERE id = :id AND status = 'processing' AND status_changed_at = :claimed"
+    " AND human_reviewed = false"
+)
+_DELETE_AI_TOPICS = text("DELETE FROM feedback_topic WHERE feedback_id = :id AND source = 'ai'")
+_HUMAN_TOPICS = text(
+    "SELECT topic_id FROM feedback_topic WHERE feedback_id = :id AND source = 'human'"
+)
+_INSERT_TOPIC = text(
+    "INSERT INTO feedback_topic (feedback_id, topic_id, source, confidence)"
+    " VALUES (:id, :topic_id, 'ai', :confidence)"
+)
+_TOPIC_IDS = text("SELECT code, id FROM topic")
+
+
+@dataclass
+class BatchOutcome:
+    done: int = 0
+    retry: int = 0
+    skipped: int = 0
+    busy: int = 0
+    # Messages whose body is not an item id; deleted, they can never succeed.
+    invalid: int = 0
+    # Messages to delete: done, skipped and invalid ones.
+    finished: list[Message] = field(default_factory=list)
+
+
+class TimedProvider:
+    """A provider wrapper that measures every call: one batch, one observation."""
+
+    def __init__(self, provider: Provider) -> None:
+        self._provider = provider
+
+    @property
+    def model_id(self) -> str:
+        return self._provider.model_id
+
+    @property
+    def prompt_version(self) -> str:
+        return self._provider.prompt_version
+
+    def tag(self, items: Sequence[ItemIn]) -> BatchResult:
+        start = time.perf_counter()
+        try:
+            return self._provider.tag(items)
+        finally:
+            PROVIDER_CALL_DURATION.labels(self._provider.model_id).observe(
+                time.perf_counter() - start
+            )
+
+
+def _claimable(row: RowMapping, dead_before: datetime) -> bool:
+    if row["human_reviewed"]:
+        return False
+    if row["status"] == "queued":
+        return True
+    if row["status"] == "processing":
+        changed: datetime | None = row["status_changed_at"]
+        return changed is None or changed <= dead_before
+    return False
+
+
+def _claim(
+    engine: Engine,
+    by_id: dict[int, Message],
+    now: datetime,
+    visibility_seconds: int,
+    outcome: BatchOutcome,
+) -> list[ItemIn]:
+    """Lock the rows, decide item by item, claim the claimable ones. Commits."""
+    dead_before = now - timedelta(seconds=visibility_seconds)
+    with begin_read_committed(engine) as conn:
+        rows = {r["id"]: r for r in conn.execute(_LOCK_ITEMS, {"ids": list(by_id)}).mappings()}
+        claimed: list[ItemIn] = []
+        for item_id, msg in by_id.items():
+            row = rows.get(item_id)
+            if row is not None and _claimable(row, dead_before):
+                claimed.append(
+                    ItemIn(
+                        id=str(item_id),
+                        text=row["text"],
+                        channel=row["channel"],
+                        product=row["product"],
+                    )
+                )
+            elif row is not None and row["status"] == "processing" and not row["human_reviewed"]:
+                # Another worker holds a live claim: leave the message, it comes back.
+                outcome.busy += 1
+            else:
+                outcome.skipped += 1
+                outcome.finished.append(msg)
+        if claimed:
+            conn.execute(_CLAIM, {"now": now, "ids": [int(i.id) for i in claimed]})
+    return claimed
+
+
+def _write_tags(
+    conn: Connection,
+    item_id: int,
+    tags: Tags,
+    claimed: datetime,
+    now: datetime,
+    provider: Provider,
+    topic_ids: dict[str, int],
+) -> bool:
+    changed = conn.execute(
+        _WRITE_DONE,
+        {
+            "id": item_id,
+            "claimed": claimed,
+            "now": now,
+            "sentiment": tags.sentiment.value,
+            # The column is DECIMAL(4,3): round here, not by the server's rules.
+            "score": Decimal(str(round(tags.sentiment_score, 3))),
+            "urgency": tags.urgency.value,
+            "summary": tags.summary,
+            "model_id": provider.model_id,
+            "prompt_version": provider.prompt_version,
+        },
+    ).rowcount
+    if not changed:
+        return False
+    # The AI's earlier topics are replaced; a person's topics are never touched,
+    # and a topic a person already set is not added again by the AI.
+    conn.execute(_DELETE_AI_TOPICS, {"id": item_id})
+    human = set(conn.execute(_HUMAN_TOPICS, {"id": item_id}).scalars())
+    for topic in tags.topics:
+        topic_id = topic_ids[topic.code.value]
+        if topic_id not in human:
+            conn.execute(
+                _INSERT_TOPIC,
+                {
+                    "id": item_id,
+                    "topic_id": topic_id,
+                    "confidence": Decimal(str(round(topic.confidence, 3))),
+                },
+            )
+    return True
+
+
+def process_batch(
+    engine: Engine,
+    queue: Queue,
+    provider: Provider,
+    messages: Sequence[Message],
+    *,
+    received_at: datetime,
+    clock: Callable[[], datetime],
+    visibility_seconds: int,
+    batch_size: int,
+    mask: bool,
+) -> BatchOutcome:
+    start = time.perf_counter()
+    outcome = BatchOutcome()
+
+    by_id: dict[int, Message] = {}
+    for msg in messages:
+        item_id = message_body.decode(msg.body)
+        if item_id is None:
+            outcome.invalid += 1
+            outcome.finished.append(msg)
+        elif item_id in by_id:
+            # The same item twice in one receive (a duplicate message): handle it
+            # once; the copy comes back later and is deleted as done.
+            outcome.busy += 1
+        else:
+            by_id[item_id] = msg
+    if outcome.invalid:
+        logger.warning("messages with an invalid body", extra={"count": outcome.invalid})
+
+    # The claim records when the messages were received, not when the claim ran:
+    # a redelivery comes at least the visibility timeout after the receive, so it
+    # always finds the claim dead (`<=`, in whole seconds). Stamped a moment
+    # later, the claim looked a fraction of a second too young at the first
+    # redelivery, and one delivery of five was wasted (seen in a compose run).
+    claimed_at = received_at
+    claimed = _claim(engine, by_id, claimed_at, visibility_seconds, outcome) if by_id else []
+
+    if claimed:
+        result = tag_items(TimedProvider(provider), claimed, batch_size=batch_size, mask=mask)
+        now = clock()
+        with begin_read_committed(engine) as conn:
+            topic_ids = {code: topic_id for code, topic_id in conn.execute(_TOPIC_IDS)}
+            for item in claimed:
+                item_id = int(item.id)
+                tags = result.tags.get(item.id)
+                if tags is not None:
+                    if _write_tags(conn, item_id, tags, claimed_at, now, provider, topic_ids):
+                        outcome.done += 1
+                    else:
+                        # The claim was lost meanwhile (a person reviewed it, or a
+                        # second worker took over): nothing of ours is written.
+                        outcome.skipped += 1
+                    outcome.finished.append(by_id[item_id])
+                    continue
+                # An error for this item: back to queued with the reason; the
+                # message is not deleted, so SQS delivers it again, and after the
+                # last delivery moves it to the dead-letter queue.
+                error = result.errors.get(item.id, "no answer")[:ERROR_MAX_CHARS]
+                conn.execute(
+                    _WRITE_RETRY, {"id": item_id, "claimed": claimed_at, "now": now, "error": error}
+                )
+                outcome.retry += 1
+
+    if outcome.finished:
+        queue.delete(outcome.finished)
+
+    for name in ("done", "retry", "skipped", "busy"):
+        WORKER_ITEMS.labels(name).inc(getattr(outcome, name))
+    duration = time.perf_counter() - start
+    WORKER_BATCH_DURATION.observe(duration)
+    logger.info(
+        "batch processed",
+        extra={
+            "size": len(messages),
+            "done": outcome.done,
+            "retried": outcome.retry,
+            "skipped": outcome.skipped,
+            "busy": outcome.busy,
+            "invalid": outcome.invalid,
+            "durationMs": round(duration * 1000),
+        },
+    )
+    return outcome
+```
+
+`apps/api/src/feedback_insights/worker/drain.py`:
+
+```python
+"""The dead-letter drain: items whose message SQS gave up on become `failed`.
+
+SQS moves a message to the dead-letter queue after its last delivery
+(maxReceiveCount). The drain marks the item `failed` with a reason, so the list
+shows it and a reprocessing (A7) can pick it, then deletes the message.
+
+Only `queued` and `processing` items that no person reviewed are marked. An item
+finished another way meanwhile (`done` after a later message, or corrected by a
+person) must not be spoiled by an old message.
+"""
+
+import logging
+from datetime import datetime
+
+from sqlalchemy import Engine, text
+
+from feedback_insights.db import begin_read_committed
+from feedback_insights.metrics import WORKER_ITEMS
+from feedback_insights.queue.base import MAX_BATCH, Queue
+from feedback_insights.worker import message
+
+logger = logging.getLogger("dlq")
+
+# Rounds per call: the drain must not keep the loop from its main queue when the
+# dead-letter queue is long; what is left is drained in the next call.
+MAX_ROUNDS = 10
+
+_MARK_FAILED = text(
+    "UPDATE feedback SET status = 'failed', status_changed_at = :now, last_error = :error"
+    " WHERE id = :id AND status IN ('queued', 'processing') AND human_reviewed = false"
+)
+
+
+def drain(engine: Engine, dlq: Queue, *, now: datetime, visibility_seconds: int) -> int:
+    """Returns the number of items marked failed."""
+    failed = 0
+    for _ in range(MAX_ROUNDS):
+        messages = dlq.receive(MAX_BATCH, wait_seconds=0, visibility_seconds=visibility_seconds)
+        if not messages:
+            break
+        with begin_read_committed(engine) as conn:
+            for msg in messages:
+                item_id = message.decode(msg.body)
+                if item_id is None:
+                    logger.warning("message with an invalid body", extra={"queue": dlq.name})
+                    continue
+                # The receive count of the dead-letter copy is not the main
+                # queue's, so the reason does not quote a number.
+                failed += conn.execute(
+                    _MARK_FAILED,
+                    {"id": item_id, "now": now, "error": "gave up: every delivery failed"},
+                ).rowcount
+        # After the commit: a crash before it leaves the messages for next time.
+        dlq.delete(messages)
+    if failed:
+        WORKER_ITEMS.labels("failed").inc(failed)
+        logger.warning("items failed", extra={"count": failed})
+    return failed
+```
+
+`apps/api/src/feedback_insights/worker/loop.py`:
+
+```python
+"""The worker's loop: one thread, three jobs.
+
+Each round: drain the dead-letter queue (every 30 s), dispatch new items (every
+DISPATCH_INTERVAL_SECONDS), then receive up to one batch with a short long poll
+and process it. One thread keeps it simple: no shared state, no locks; the queue
+spreads the work over several worker copies instead.
+
+On SIGTERM the stop event is set: the batch in hand is finished, a batch received
+after the signal is handed back unstarted, and the loop ends. The long poll is 5
+seconds, so the worker stops well within the platform's 25-second budget.
+"""
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+from datetime import datetime
+
+from sqlalchemy import Engine
+
+from feedback_insights.ai.provider import Provider
+from feedback_insights.metrics import QUEUE_ERRORS, WORKER_LOOP_ERRORS
+from feedback_insights.queue.base import Queue, QueueError
+from feedback_insights.worker.dispatch import dispatch
+from feedback_insights.worker.drain import drain
+from feedback_insights.worker.process import process_batch
+
+logger = logging.getLogger("worker")
+
+RECEIVE_WAIT_SECONDS = 5
+DRAIN_INTERVAL_SECONDS = 30
+# After a failed round the loop waits 1, 2, 4 ... seconds, at most this long.
+MAX_BACKOFF_SECONDS = 30
+
+
+class Worker:
+    def __init__(
+        self,
+        engine: Engine,
+        queue: Queue,
+        dlq: Queue,
+        provider: Provider,
+        *,
+        clock: Callable[[], datetime],
+        visibility_seconds: int,
+        stale_minutes: int,
+        dispatch_interval_seconds: int,
+        batch_size: int,
+        mask: bool,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.engine = engine
+        self.queue = queue
+        self.dlq = dlq
+        self.provider = provider
+        self.clock = clock
+        self.visibility_seconds = visibility_seconds
+        self.stale_minutes = stale_minutes
+        self.dispatch_interval_seconds = dispatch_interval_seconds
+        self.batch_size = batch_size
+        self.mask = mask
+        self.monotonic = monotonic
+        # When the loop last started a round; /healthz reads it.
+        self.last_beat = monotonic()
+        self._next_drain = 0.0
+        self._next_dispatch = 0.0
+
+    def run_once(self, stop: threading.Event) -> None:
+        """One round. Raises on a database or queue error; run() handles that."""
+        self.last_beat = self.monotonic()
+        # The drain first: after a long outage, the items whose message reached
+        # the dead-letter queue become failed before the dispatcher could take
+        # them for stuck ones and send them again.
+        if self.last_beat >= self._next_drain:
+            drain(
+                self.engine, self.dlq, now=self.clock(), visibility_seconds=self.visibility_seconds
+            )
+            self._next_drain = self.last_beat + DRAIN_INTERVAL_SECONDS
+        if self.last_beat >= self._next_dispatch:
+            dispatch(self.engine, self.queue, now=self.clock(), stale_minutes=self.stale_minutes)
+            self._next_dispatch = self.last_beat + self.dispatch_interval_seconds
+        # Up to one provider batch per receive (SQS gives at most 10). The time
+        # is taken before the receive: it becomes the claim time.
+        received_at = self.clock()
+        messages = self.queue.receive(
+            self.batch_size,
+            wait_seconds=RECEIVE_WAIT_SECONDS,
+            visibility_seconds=self.visibility_seconds,
+        )
+        if stop.is_set():
+            if messages:
+                self.queue.release(messages)
+                logger.info("handed back unstarted messages", extra={"count": len(messages)})
+            return
+        if messages:
+            process_batch(
+                self.engine,
+                self.queue,
+                self.provider,
+                messages,
+                received_at=received_at,
+                clock=self.clock,
+                visibility_seconds=self.visibility_seconds,
+                batch_size=self.batch_size,
+                mask=self.mask,
+            )
+
+    def run(self, stop: threading.Event) -> None:
+        backoff = 0
+        while not stop.is_set():
+            try:
+                self.run_once(stop)
+                backoff = 0
+            except Exception as exc:
+                # The worker survives a database or queue outage, and a bug that
+                # one item triggers: that message comes back and, after its last
+                # delivery, ends in the dead-letter queue instead of crash-looping
+                # the pod.
+                WORKER_LOOP_ERRORS.inc()
+                if isinstance(exc, QueueError):
+                    QUEUE_ERRORS.labels(exc.operation).inc()
+                    logger.warning("queue error", extra={"error": str(exc)})
+                else:
+                    logger.exception("round failed")
+                backoff = min(max(1, backoff * 2), MAX_BACKOFF_SECONDS)
+                # wait() returns at once on SIGTERM.
+                stop.wait(backoff)
+        logger.info("worker stopped")
+```
+
+`apps/api/src/feedback_insights/worker/health.py`:
+
+```python
+"""The worker's small HTTP server: /healthz, /readyz, /metrics on port 8080.
+
+The standard library's threaded server in a daemon thread: three fixed routes do
+not need a web framework, and the loop keeps the main thread.
+
+- /healthz: the loop started a round recently. A loop stuck for good (a hung call)
+  gets the pod restarted; a database outage does not, because the loop keeps
+  going round (with backoff) while the database is down.
+- /readyz: the database answers.
+- /metrics: Prometheus, from the same registry as the api's.
+"""
+
+import logging
+import threading
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from sqlalchemy import Engine
+from sqlalchemy.exc import SQLAlchemyError
+
+from feedback_insights.db import ping
+
+logger = logging.getLogger("health")
+
+
+class HealthServer:
+    def __init__(
+        self,
+        port: int,
+        engine: Engine,
+        beat_age: Callable[[], float],
+        max_beat_age: float,
+    ) -> None:
+        self.engine = engine
+        self.beat_age = beat_age
+        self.max_beat_age = max_beat_age
+        self._server = ThreadingHTTPServer(("0.0.0.0", port), self._handler())  # noqa: S104  # in a container: the kubelet must reach it
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    @property
+    def port(self) -> int:
+        return self._server.server_address[1]
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+    def _answer(self, path: str) -> tuple[int, str, bytes]:
+        if path == "/healthz":
+            if self.beat_age() <= self.max_beat_age:
+                return 200, "application/json", b'{"status":"ok"}'
+            logger.warning("loop stuck", extra={"beatAgeSeconds": round(self.beat_age())})
+            return 503, "application/json", b'{"status":"stuck"}'
+        if path == "/readyz":
+            try:
+                ping(self.engine)
+            except SQLAlchemyError as exc:
+                logger.warning("database not ready", extra={"error": type(exc).__name__})
+                return 503, "application/json", b'{"status":"unavailable"}'
+            return 200, "application/json", b'{"status":"ok"}'
+        if path == "/metrics":
+            return 200, CONTENT_TYPE_LATEST, generate_latest()
+        return 404, "application/json", b'{"status":"not found"}'
+
+    def _handler(self) -> type[BaseHTTPRequestHandler]:
+        answer = self._answer
+
+        class Handler(BaseHTTPRequestHandler):
+            # No "Server: BaseHTTP/... Python/..." version banner.
+            server_version = "worker"
+            sys_version = ""
+
+            def do_GET(self) -> None:  # the name http.server calls
+                status, content_type, body = answer(self.path.split("?", 1)[0])
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                # Probes every few seconds would flood the log; errors are
+                # logged where they happen.
+                return
+
+        return Handler
+```
+
+`apps/api/src/feedback_insights/settings.py (the new class)`:
+
+```python
+class WorkerSettings(Settings):
+    """The worker's settings: the database, the AI part, and the queues.
+
+    A class of its own so that only the worker needs the SQS variables: the api
+    never touches a queue (the worker's dispatcher sends the messages), so on the
+    platform the api's role has no SQS permission at all.
+    """
+
+    # Full queue URLs, as Terraform outputs them. Locally the ElasticMQ URLs; the
+    # endpoint itself comes from botocore's own AWS_ENDPOINT_URL_SQS variable.
+    sqs_queue_url: str = Field(min_length=1)
+    sqs_dlq_url: str = Field(min_length=1)
+    # Given to boto3 explicitly, so a missing region fails here, at start.
+    aws_region: str = Field(min_length=1)
+
+    # How long a received message stays hidden from other workers. Passed on
+    # every receive, so this value counts, not the queue's default. The whole
+    # batch (the provider call included) must finish within it.
+    sqs_visibility_seconds: int = Field(default=120, ge=10, le=12 * 3600)
+    # Deliveries before SQS moves a message to the dead-letter queue. Must equal
+    # the queue's maxReceiveCount; the worker checks that at start.
+    sqs_max_receives: int = Field(default=5, ge=1, le=1000)
+    # An item queued or processing for longer than this gets a new message. Must
+    # be longer than any message can live in the queue (see the validator).
+    queue_stale_minutes: int = Field(default=30, ge=1, le=7 * 24 * 60)
+    # How often the dispatcher looks for new items.
+    dispatch_interval_seconds: int = Field(default=5, ge=1, le=3600)
+
+    @model_validator(mode="after")
+    def _stale_after_last_delivery(self) -> WorkerSettings:
+        # While the first message can still be delivered, a second one only
+        # risks paying the provider twice. After the last delivery the message
+        # is in the dead-letter queue and the item becomes "failed", so a stuck
+        # item older than this has truly lost its message.
+        last_delivery = self.sqs_visibility_seconds * self.sqs_max_receives
+        if self.queue_stale_minutes * 60 <= last_delivery:
+            raise ValueError(
+                "QUEUE_STALE_MINUTES must be longer than"
+                f" SQS_VISIBILITY_SECONDS x SQS_MAX_RECEIVES ({last_delivery} s)"
+            )
+        return self
+```
+
+`apps/api/src/feedback_insights/db.py (the new function)`:
+
+```python
+def begin_read_committed(engine: Engine) -> AbstractContextManager[Connection]:
+    """A transaction in READ COMMITTED, for the worker.
+
+    MySQL's default (REPEATABLE READ) also locks the gaps next to the rows a
+    statement searches, even when it finds none. Two workers writing different
+    items then lock each other's gaps in feedback_topic and deadlock (seen in the
+    first two-worker run). READ COMMITTED locks only the rows themselves; every
+    worker write is a single-row check-and-set, so it needs nothing more.
+    """
+    return engine.execution_options(isolation_level="READ COMMITTED").begin()
+```
+
+`apps/api/src/feedback_insights/cli.py (the new command)`:
+
+```python
+def check_redrive(settings: WorkerSettings) -> None:
+    """Refuse to start when SQS_MAX_RECEIVES is not the queue's maxReceiveCount:
+    the stale threshold (see WorkerSettings) is only safe if both agree."""
+    log = logging.getLogger("startup")
+    client = make_sqs_client(settings.aws_region)
+    try:
+        actual = max_receive_count(client, settings.sqs_queue_url)
+    except QueueError as exc:
+        log.error("cannot read the queue's redrive policy", extra={"error": str(exc)})
+        raise SystemExit(1) from None
+    if actual != settings.sqs_max_receives:
+        log.error(
+            "SQS_MAX_RECEIVES does not match the queue",
+            extra={
+                "queue": queue_name(settings.sqs_queue_url),
+                "maxReceiveCount": actual,
+                "sqsMaxReceives": settings.sqs_max_receives,
+            },
+        )
+        raise SystemExit(1)
+
+
+def run_worker() -> None:
+    settings = load_settings(WorkerSettings)
+    configure_logging(settings.log_level)
+    log = logging.getLogger("startup")
+    log_masking(settings)
+    check_redrive(settings)
+
+    client = make_sqs_client(settings.aws_region)
+    engine = create_db_engine(settings)
+    worker = Worker(
+        engine,
+        SqsQueue(client, settings.sqs_queue_url),
+        SqsQueue(client, settings.sqs_dlq_url),
+        make_provider(settings),
+        clock=utc_now,
+        visibility_seconds=settings.sqs_visibility_seconds,
+        stale_minutes=settings.queue_stale_minutes,
+        dispatch_interval_seconds=settings.dispatch_interval_seconds,
+        # SQS hands out at most 10 messages per receive.
+        batch_size=min(settings.ai_batch_size, 10),
+        mask=settings.mask_pii,
+    )
+    # A round can take as long as one batch may (the visibility timeout); only a
+    # loop silent for longer than that, plus a margin, counts as stuck.
+    health = HealthServer(
+        settings.port,
+        engine,
+        beat_age=lambda: worker.monotonic() - worker.last_beat,
+        max_beat_age=settings.sqs_visibility_seconds + 60,
+    )
+    stop = threading.Event()
+
+    def _on_signal(signum: int, _frame: object) -> None:
+        log.info("stopping", extra={"signal": signal.Signals(signum).name})
+        stop.set()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+    health.start()
+    log.info(
+        "starting worker",
+        extra={
+            "port": settings.port,
+            "queue": queue_name(settings.sqs_queue_url),
+            "provider": settings.ai_provider,
+        },
+    )
+    try:
+        worker.run(stop)
+    finally:
+        health.stop()
+        engine.dispose()
+```
+
+`compose/elasticmq.conf`:
+
+```hocon
+# ElasticMQ for local development: the two queues Terraform creates on AWS.
+# Mounted over the image's /opt/elasticmq.conf by docker-compose.yml and by the
+# image smoke test.
+include classpath("application.conf")
+
+# The host and port in the queue URLs ElasticMQ hands out: the compose service name.
+node-address {
+  protocol = http
+  host = elasticmq
+  port = 9324
+  context-path = ""
+}
+
+rest-sqs {
+  enabled = true
+  bind-port = 9324
+  bind-hostname = "0.0.0.0"
+  # Refuse what real SQS refuses (e.g. more than 10 messages per batch).
+  sqs-limits = strict
+}
+
+rest-stats {
+  enabled = false
+}
+
+queues {
+  feedback-dlq {}
+  feedback {
+    defaultVisibilityTimeout = 120 seconds
+    # Must equal the worker's SQS_MAX_RECEIVES (5); the worker checks at start.
+    deadLettersQueue {
+      name = "feedback-dlq"
+      maxReceiveCount = 5
+    }
+  }
+}
+
+aws {
+  region = eu-central-1
+  # ElasticMQ's placeholder account, not a real one.
+  accountId = 000000000000
+}
+```
