@@ -16,6 +16,7 @@ dependencies = [
     # this package for it (mysql_native_password was removed in 9.x).
     "cryptography>=51",
     "prometheus-client>=0.27,<0.28",
+    "alembic>=1.20,<1.21",
 ]
 
 [project.scripts]

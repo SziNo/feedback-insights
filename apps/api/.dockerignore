@@ -1,4 +1,6 @@
 # Only pyproject.toml, uv.lock, README.md and src/ are needed in the image.
+# The migrations are inside src/; alembic.ini is a developer's file, and the sample
+# data is only read by the tests and `eval`.
 .venv
 .env
 .env.*
@@ -8,3 +10,5 @@ tests
 .ruff_cache
 .mypy_cache
 Dockerfile
+alembic.ini
+sample-data

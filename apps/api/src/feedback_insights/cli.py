@@ -1,7 +1,7 @@
 """The single entry point of the image: `feedback-insights <command>`.
 
-One image runs as several processes on the platform (api now; worker, migrate and
-digest in later phases); the command decides which. argparse is enough for a few
+One image runs as several processes on the platform (api and migrate now; worker
+and digest in later phases); the command decides which. argparse is enough for a few
 subcommands and adds no dependency.
 """
 
@@ -9,11 +9,18 @@ import argparse
 import json
 import logging
 import sys
+from datetime import date
+from pathlib import Path
 
 import uvicorn
 from pydantic import ValidationError
 
+from feedback_insights import migrate
 from feedback_insights.app import create_app
+from feedback_insights.db import create_db_engine
+from feedback_insights.generator import generate as gen
+from feedback_insights.generator import trends
+from feedback_insights.generator.write import write_all
 from feedback_insights.logs import configure_logging
 from feedback_insights.settings import Settings
 
@@ -59,14 +66,53 @@ def run_api() -> None:
     )
 
 
+def run_migrate() -> None:
+    settings = load_settings()
+    configure_logging(settings.log_level)
+    engine = create_db_engine(settings)
+    try:
+        migrate.upgrade(engine)
+    except Exception:
+        # One JSON line with the stack trace, and a non-zero exit code: the
+        # Kubernetes Job then fails and the deploy does not go on.
+        logging.getLogger("migrate").exception("migration failed")
+        raise SystemExit(1) from None
+    finally:
+        engine.dispose()
+
+
+def run_generate(seed: int, end_date: date, count: int, out_dir: Path) -> None:
+    # No settings and no database: the generator only writes files.
+    configure_logging("INFO")
+    rows = write_all(out_dir, seed=seed, end_date=end_date, count=count)
+    logging.getLogger("generate").info(
+        "sample data written", extra={"outDir": str(out_dir), "rows": rows, "seed": seed}
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="feedback-insights")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("api", help="run the HTTP API on port 8080")
+    commands.add_parser("migrate", help="bring the database schema to the newest version")
+    generate = commands.add_parser("generate", help="write the sample CSV files")
+    generate.add_argument("--seed", type=int, default=gen.DEFAULT_SEED)
+    generate.add_argument(
+        "--end-date",
+        type=date.fromisoformat,
+        default=trends.DEFAULT_END_DATE,
+        help="the last day of the 18-month window (default: %(default)s)",
+    )
+    generate.add_argument("--count", type=int, default=gen.DEFAULT_COUNT)
+    generate.add_argument("--out-dir", type=Path, default=Path("sample-data"))
     args = parser.parse_args(argv)
 
     if args.command == "api":
         run_api()
+    elif args.command == "migrate":
+        run_migrate()
+    elif args.command == "generate":
+        run_generate(args.seed, args.end_date, args.count, args.out_dir)
 
 
 if __name__ == "__main__":

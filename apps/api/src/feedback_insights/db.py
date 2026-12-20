@@ -35,6 +35,9 @@ def create_db_engine(settings: Settings) -> Engine:
         "connect_timeout": CONNECT_TIMEOUT_SECONDS,
         "read_timeout": CONNECT_TIMEOUT_SECONDS * 5,
         "write_timeout": CONNECT_TIMEOUT_SECONDS * 5,
+        # DATETIME columns hold no time zone: every session works in UTC, so
+        # NOW() and the values the code writes mean the same instant everywhere.
+        "init_command": "SET time_zone = '+00:00'",
     }
     if settings.db_tls:
         connect_args["ssl"] = _ssl_context(settings)

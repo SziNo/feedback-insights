@@ -5,14 +5,15 @@ survey answers and chats. An AI model tags every item (sentiment, topics from a 
 summary). The tags are stored in plain database columns, so the team can filter, search and follow trends over time
 with SQL. It is not a chatbot.
 
-> **Status:** under construction. The backend skeleton (A1) runs; the features come in the next phases.
+> **Status:** under construction. The backend skeleton (A1), the database schema and the sample data (A2) are done;
+> the features come in the next phases.
 
 ## The data is generated
 
 The sample company, **Ohmora**, a European online electronics shop, and all of its products are **fictional**. Any
 resemblance to a real company, brand or product is coincidental. The sample feedback is produced by a seeded generator
 script in this repository, with built-in trends for the dashboard to find. No real customer data and no downloaded
-dataset is used.
+dataset is used. The files, their columns and the trends: [`apps/api/sample-data/`](apps/api/sample-data/README.md).
 
 ## Architecture (planned)
 
@@ -39,8 +40,8 @@ Kubernetes manifests, deploy) will live in a separate repository made from that 
 | ----- | ------------------------------------------------------------------------- | ------ |
 | A0    | the repository, rules and docs                                            | done   |
 | A1    | backend skeleton, minimal CI, branch ruleset                              | done   |
-| A2    | data model, migrations, the data generator                                | next   |
-| A3    | login and the two roles (admin, analyst)                                  |        |
+| A2    | data model, migrations, the data generator                                | done   |
+| A3    | login and the two roles (admin, analyst)                                  | next   |
 | A4    | import, list with filters, full-text search, export                       |        |
 | A5    | the provider interface, the `fake` provider, masking, queue, worker, eval |        |
 | A6    | the `bedrock` provider                                                    |        |
@@ -53,7 +54,7 @@ Kubernetes manifests, deploy) will live in a separate repository made from that 
 
 ```bash
 cp .env.example .env        # then change the passwords
-docker compose up --build   # MySQL 9.7 and the API on localhost:8080
+docker compose up --build   # MySQL 9.7, the migration, then the API on localhost:8080
 curl localhost:8080/readyz
 ```
 

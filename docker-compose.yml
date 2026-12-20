@@ -2,7 +2,7 @@
 # the gateway and the frontend in A9.
 #
 #   cp .env.example .env    # then change the passwords
-#   docker compose up --build
+#   docker compose up --build   # migrate runs once, then the api starts
 #   curl localhost:8080/readyz
 
 services:
@@ -33,8 +33,31 @@ services:
       timeout: 3s
       retries: 20
 
+  # The schema migration, as a one-off run before the api, like the Kubernetes Job
+  # before every deploy on the platform. The api never migrates at start.
+  migrate:
+    build: ./apps/api
+    image: feedback-insights-api:local
+    command: ["migrate"]
+    environment:
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_NAME: ${DB_NAME:?set it in .env}
+      DB_USER: ${DB_USER:?set it in .env}
+      DB_PASSWORD: ${DB_PASSWORD:?set it in .env}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+
   api:
     build: ./apps/api
+    image: feedback-insights-api:local
     command: ["api"]
     environment:
       DB_HOST: mysql
@@ -53,8 +76,8 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     depends_on:
-      mysql:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
 volumes:
   mysql-data:

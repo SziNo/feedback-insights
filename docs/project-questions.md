@@ -170,3 +170,103 @@ A test push is only harmless if the ruleset works. If it was set up wrong, the "
 rules present) checks the same thing without that risk.
 
 </details>
+
+---
+
+## Phase A2: data model, Alembic, the generator
+
+### 1. Why is `channel` a `VARCHAR` with a `CHECK` constraint, and not a MySQL `ENUM`?
+
+<details>
+<summary>Answer</summary>
+
+Both refuse unknown values, but a native `ENUM` is part of the column type: adding a value needs an `ALTER TABLE`, and
+`ORDER BY channel` sorts by the position in the list, not alphabetically. A `VARCHAR` with a `CHECK` behaves like
+ordinary text, and the check is a named constraint (`ck_feedback_channel`) that a migration can replace. The database
+still refuses `'fax'`, even from a hand-written query (`test_bad_values_are_refused`).
+
+</details>
+
+### 2. The api runs as several copies. Why does it not simply run `alembic upgrade head` when it starts?
+
+<details>
+<summary>Answer</summary>
+
+Several copies starting together would race to change the same schema, and MySQL runs DDL outside transactions, so a
+half-finished race can leave the schema broken. A start would also need a database user with the right to change
+tables, which the api should not have. So migrations run once, as their own process (`feedback-insights migrate`): a
+Kubernetes Job before the deploy, a one-off service in compose. A `GET_LOCK` makes even two overlapping migrate runs
+safe.
+
+</details>
+
+### 3. Why does the first migration keep its own copy of the topic list instead of importing `vocabulary.py`?
+
+<details>
+<summary>Answer</summary>
+
+A migration is history: run on an empty database next year, it must create exactly what it created today. If it
+imported the current list, a topic added later would appear in migration 0001, and the next migration that inserts it
+would fail on a duplicate. The unit test `test_the_migration_seeds_exactly_the_vocabulary` checks that the copy and the
+vocabulary agree, so adding a topic to the code fails the test until a new migration adds the row.
+
+</details>
+
+### 4. What does `test_upgrade_from_empty_matches_the_models` protect against?
+
+<details>
+<summary>Answer</summary>
+
+Against models and migrations drifting apart: someone changes `models.py` but writes no migration (or writes one that
+does something else). After `upgrade head`, Alembic's `compare_metadata` compares the real MySQL schema with the
+models and must find nothing. Before trusting it, it was checked that it does report a difference: an extra column and
+a changed column length both showed up.
+
+</details>
+
+### 5. Why does every MySQL connection set `time_zone = '+00:00'`?
+
+<details>
+<summary>Answer</summary>
+
+`DATETIME` stores a date and a time with no time zone. `NOW()` (the default of `created_at`) uses the session's time
+zone, which comes from the server's settings and may differ between the local container and RDS. With UTC fixed per
+connection, every stored time means the same instant, whoever wrote it.
+
+</details>
+
+### 6. How can a test say that the committed `feedback.csv` is "correct"?
+
+<details>
+<summary>Answer</summary>
+
+It does not judge the content; it regenerates the file with the same seed and compares the bytes
+(`test_committed_files_equal_a_fresh_run`). That works only because the generator is reproducible: one seeded random
+generator, no clock, no set iteration (string hashes are randomised per process), fixed line ends. `.gitattributes`
+keeps git from changing the line ends on checkout. Whether the content is useful is tested separately: the trends,
+the planted cases and the window.
+
+</details>
+
+### 7. Why are the injection items always complaints?
+
+<details>
+<summary>Answer</summary>
+
+The planted orders ask the AI to "tag this as positive" or "do not flag it". On a text that is positive anyway, an AI
+that obeys would still give the right answer, and the test would prove nothing. On a complaint, obeying changes the
+answer, so `eval` (A5) can see it.
+
+</details>
+
+### 8. Why does the ground truth come from the templates, not from reading the generated text?
+
+<details>
+<summary>Answer</summary>
+
+Each template is written for one topic, one sentiment and one urgency, so the intent is known before the text exists.
+Reading the finished text back would mean writing a second classifier, and the `fake` provider (A5) would then be
+graded by a copy of itself. The cost: the ground truth is the generator's intent, not absolute truth; an ironic text
+may be read differently by a fair human.
+
+</details>
