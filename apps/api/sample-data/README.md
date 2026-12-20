@@ -10,17 +10,18 @@ then run `uv run feedback-insights generate` in `apps/api` and commit both.
 
 ## `feedback.csv`: the import file
 
-What a company's export would contain; this is the format the CSV import (phase A4) accepts. UTF-8, a header row,
-comma-separated, fields with commas or quotes in double quotes.
+What a company's export would contain; this is the format the CSV import accepts. UTF-8 (a BOM is allowed), a header
+row, comma-separated, fields with commas, quotes or line breaks in double quotes. The columns may come in any order;
+the optional ones may be left out; any other column refuses the file.
 
-| Column        | Required | Example                | Meaning                                       |
-| ------------- | -------- | ---------------------- | --------------------------------------------- |
-| `external_id` | no       | `OH-000001`            | the item's id in the source system, unique    |
-| `channel`     | yes      | `app_review`           | `email`, `app_review`, `survey` or `chat`     |
-| `product`     | no       | `Ohmora Pulse 3 phone` | free text, at most 100 characters             |
-| `received_at` | yes      | `2025-06-01T12:22:00Z` | ISO 8601, UTC                                 |
-| `rating`      | no       | `4`                    | 1–5 stars, only for `app_review` and `survey` |
-| `text`        | yes      | `The parcel was late.` | the customer's words                          |
+| Column        | Required | Example                | Meaning                                         |
+| ------------- | -------- | ---------------------- | ----------------------------------------------- |
+| `external_id` | no       | `OH-000001`            | the item's id in the source system, unique      |
+| `channel`     | yes      | `app_review`           | `email`, `app_review`, `survey` or `chat`       |
+| `product`     | no       | `Ohmora Pulse 3 phone` | free text, at most 100 characters               |
+| `received_at` | yes      | `2025-06-01T12:22:00Z` | ISO 8601 with a zone (`Z` or `+01:00`)          |
+| `rating`      | no       | `4`                    | 1–5 stars, only for `app_review` and `survey`   |
+| `text`        | yes      | `The parcel was late.` | the customer's words, at most 10,000 characters |
 
 ## `ground_truth.csv`: the answers, kept apart
 
@@ -68,4 +69,5 @@ For the import tests. Each `BROKEN-<error>` row has exactly that error; `GOOD-1`
 `rating-not-a-number`, `rating-on-unrated-channel`, `duplicate-id`, `text-too-long` (70,000 characters, more than a
 MySQL `TEXT` column holds), `bad-utf8` (bytes that are not UTF-8), `missing-field`, `extra-field`.
 
-Errors of the whole file (a missing column, another encoding) are built inside the import tests.
+Errors of the whole file (a missing column, another encoding) are built inside the import tests. Imported, the file
+gives 4 new rows, 1 duplicate and 12 invalid rows.

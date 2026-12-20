@@ -9,6 +9,7 @@ The backend: one Python package and one container image. The command decides wha
 | `feedback-insights generate`                     | writes the sample CSV files (no database, local use)                 | A2    |
 | `feedback-insights create-admin --username NAME` | creates an admin (password from a prompt or `--password-stdin`)      | A3    |
 | `feedback-insights cleanup`                      | deletes expired sessions and old failed-login rows (later a CronJob) | A3    |
+| `feedback-insights import-csv FILE [--dry-run]`  | the API's CSV import from a file, without a login; prints the report | A4    |
 | `worker`                                         | the queue worker                                                     | A5    |
 | `digest`                                         | the weekly digest                                                    | A7    |
 
@@ -28,6 +29,14 @@ The backend: one Python package and one container image. The command decides wha
 | `POST /api/users`               | admin: create a user with a temporary password                                   |
 | `PATCH /api/users/{id}`         | admin: change the role or disable/enable                                         |
 | `POST /api/users/{id}/password` | admin: set a new temporary password (also lifts a lock)                          |
+| `POST /api/imports`             | admin: import a CSV (`text/csv` body); `?dryRun=true` only checks and counts     |
+| `GET /api/imports`              | admin: the import jobs, newest first, paged                                      |
+| `GET /api/imports/{id}`         | admin: one import job with its row errors                                        |
+| `GET /api/feedback`             | the list: filters, free-text search, sorting, paging                             |
+| `GET /api/feedback/export.csv`  | the same list as a CSV file (every export is logged)                             |
+| `GET /api/feedback/{id}`        | one item with its whole text and its topics                                      |
+| `GET /api/topics`               | the fixed topic list, for the filter                                             |
+| `GET /api/products`             | the products that occur, for the filter                                          |
 
 `/healthz`, `/readyz` and `/metrics` are at the root on purpose: CloudFront forwards only `/api/*`, so they stay inside
 the cluster.
@@ -60,6 +69,8 @@ variable (never its value) and exit code 1.
 | `COOKIE_SECURE`        | no       | `true`                      | send the session cookie over HTTPS only; `false` only for local http |
 | `SESSION_IDLE_MINUTES` | no       | `120`                       | a session ends after this long without a request                     |
 | `SESSION_MAX_HOURS`    | no       | `12`                        | a session ends this long after the login in any case                 |
+| `IMPORT_MAX_BYTES`     | no       | `10485760` (10 MiB)         | the largest CSV an import accepts; `413 file_too_large` above it     |
+| `IMPORT_MAX_ROWS`      | no       | `50000`                     | the most data rows in one CSV; `422 too_many_rows` above it          |
 | `LOG_LEVEL`            | no       | `INFO`                      | `DEBUG`, `INFO`, `WARNING`, `ERROR`                                  |
 | `PORT`                 | no       | `8080`                      | the HTTP port                                                        |
 
@@ -69,10 +80,10 @@ There is no public sign-up. The first admin is created on the command line; admi
 temporary password, which the user must replace at the first login (until then every endpoint except `me`, `logout`
 and `password` answers `403 password_change_required`).
 
-| Role      | May                                                                     |
-| --------- | ----------------------------------------------------------------------- |
-| `analyst` | read, filter, search, correct tags, export (the endpoints come from A4) |
-| `admin`   | everything an analyst may, plus import, reprocessing, user management   |
+| Role      | May                                                                   |
+| --------- | --------------------------------------------------------------------- |
+| `analyst` | read, filter, search, export; correct tags (from A7)                  |
+| `admin`   | everything an analyst may, plus import, reprocessing, user management |
 
 - **Session:** a random token in the `fi_session` cookie (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/api`). The
   database keeps only its SHA-256. Logout, a password change and disabling a user end sessions at once.
@@ -94,9 +105,61 @@ docker compose run --rm migrate create-admin --username admin           # asks f
 printf '%s\n' "$PASSWORD" | feedback-insights create-admin --username admin --password-stdin
 ```
 
+## Import
+
+An admin sends the CSV itself as the request body (`Content-Type: text/csv`); the format is in
+[`sample-data/README.md`](sample-data/README.md). The answer is a report: how many rows were new, duplicates or
+invalid, and the first 100 row errors (line, `externalId`, `code`, `message`).
+
+```bash
+curl -b cookies.txt -H "X-CSRF-Token: $CSRF" -H 'Content-Type: text/csv' \
+  --data-binary @feedback.csv 'localhost:8080/api/imports?dryRun=true&filename=feedback.csv'
+```
+
+- **Preview:** `?dryRun=true` checks everything and counts, but writes nothing (`200`, no job). The real import
+  (`201`) checks the whole file again: the database may have changed in between, so only its report counts.
+- **A refused file** (not UTF-8, a wrong header, too big, too many rows, broken CSV) gives `422` with one error code
+  and writes nothing. **A bad row** is skipped and reported; the other rows are imported.
+- **Duplicates:** an item with an `external_id` is the same item as an earlier one with that id (case does not
+  matter); an item without one is a duplicate if its channel, time, product and text are all the same.
+- **One import at a time** (a MySQL `GET_LOCK`): a second one meanwhile gets `409 import_in_progress`.
+- **All or nothing:** the new items and the job's counts are written in one transaction; an import that fails half
+  way leaves no items and a `failed` job.
+
+From the command line (e.g. the sample data in compose; the image does not contain `sample-data/`, so it is mounted):
+
+```bash
+docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate import-csv /data/feedback.csv
+```
+
+> **Before going live on the platform:** try a 10 MiB upload through the whole chain (CloudFront, the VPC origin,
+> Envoy). Each of them has its own body-size limit and timeout; the app's `IMPORT_MAX_BYTES` only helps if the
+> request reaches it.
+
+## List, search, export
+
+`GET /api/feedback` and `GET /api/feedback/export.csv` take the same parameters, so an export is exactly the list.
+
+| Parameter                                              | Meaning                                                                                                                  |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| `from`, `to`                                           | `received_at` from (inclusive) and before (exclusive); a time without a zone is UTC                                      |
+| `channel`, `product`, `sentiment`, `urgency`, `status` | repeatable: any of the given values                                                                                      |
+| `topic`                                                | repeatable: items with any of these topics                                                                               |
+| `humanReviewed`                                        | `true` or `false`                                                                                                        |
+| `mismatch`                                             | `true`: 4–5 stars with a negative sentiment, or 1–2 stars with a positive one                                            |
+| `q`                                                    | words in the text (MySQL FULLTEXT): every word must occur, each as a prefix                                              |
+| `sort`                                                 | `-receivedAt` (default), `receivedAt`, `rating`, `-rating`, `sentimentScore`, `-sentimentScore`, `relevance` (needs `q`) |
+| `page`, `pageSize`                                     | paging; `pageSize` at most 100 (list only)                                                                               |
+
+- **Search:** only letters and digits are used; words shorter than three letters and MySQL's stopwords (`the`, `is`,
+  ...) are dropped, because the index does not contain them. A search with no usable word gives `422 bad_search`.
+- **Export:** UTF-8 with a BOM (Excel opens it right), `\r\n` line ends. A text cell that starts with `=`, `+`, `-`,
+  `@`, a tab or a carriage return gets a `'` in front, so a spreadsheet does not run it as a formula. Every export is
+  written to `export_log` (who, which filters, how many rows) and to the `audit` log.
+
 ## Database
 
-Six tables so far; the others (imports, corrections, digests) come with the phase whose feature uses them.
+Eight tables so far; the others (corrections, digests) come with the phase whose feature uses them.
 
 | Table            | What                                                                                                                            |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------- |
@@ -106,6 +169,8 @@ Six tables so far; the others (imports, corrections, digests) come with the phas
 | `user_session`   | a logged-in browser: SHA-256 of the token, CSRF token, idle and absolute expiry, IP, user agent                                 |
 | `login_failure`  | one failed login by client IP, for the per-IP limit                                                                             |
 | `feedback_topic` | an item's topics, each with `source` (`ai` or `human`) and the AI's `confidence`                                                |
+| `import_job`     | one CSV import: who, from where (`api`/`cli`), status, the counts and the first 100 row errors                                  |
+| `export_log`     | one export: who, the filters, how many rows                                                                                     |
 
 The fixed values (channels, statuses, sentiments, urgencies, topics) are in `vocabulary.py`; the columns are `VARCHAR`
 with a `CHECK` constraint, so the database itself refuses anything else. All times are UTC: every connection sets its
@@ -117,7 +182,7 @@ compose), never at app start. A MySQL lock (`GET_LOCK`) makes a second run wait 
 ```bash
 cd apps/api
 # change models.py, then, against a database at the current head:
-uv run --env-file .env alembic revision --autogenerate --rev-id 0002 -m "what changed"
+uv run --env-file .env alembic revision --autogenerate --rev-id 0004 -m "what changed"
 # read and tidy the generated file; the tests check that models and migrations agree
 ```
 
@@ -156,6 +221,8 @@ the metrics.
 | `http_requests_total`           | `method`, `route`, `status`                      |
 | `http_request_duration_seconds` | `method`, `route`                                |
 | `auth_logins_total`             | `result` (`ok`, `bad_credentials`, `ip_limited`) |
+| `import_rows_total`             | `result` (`new`, `duplicate`, `invalid`)         |
+| `exports_total`                 |                                                  |
 
 `route` is the route template (`/api/items/{item_id}`), or `unmatched`, never the raw path.
 

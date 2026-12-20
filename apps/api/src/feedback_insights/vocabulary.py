@@ -83,3 +83,18 @@ class Role(StrEnum):
 
     ADMIN = "admin"
     ANALYST = "analyst"
+
+
+class ImportStatus(StrEnum):
+    """An import job's state. There is no "queued": an import runs inside its request."""
+
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+
+
+class ImportSource(StrEnum):
+    """Where an import came from: the API (an admin's upload) or the CLI (no user)."""
+
+    API = "api"
+    CLI = "cli"

@@ -1,9 +1,9 @@
 """The database tables (SQLAlchemy 2, typed).
 
 The core of the domain (feedback items, the fixed topic list and the link between
-them, A2) and the login tables (users, sessions, failed logins, A3). The other
-tables (imports, corrections, digests) are added in the phase whose feature uses
-them, each with its own migration.
+them, A2), the login tables (users, sessions, failed logins, A3) and the import and
+export records (A4). The other tables (corrections, digests) are added in the phase
+whose feature uses them, each with its own migration.
 
 All times are UTC. MySQL DATETIME holds no time zone, so every connection sets its
 session time zone to UTC (see db.py) and the code only writes UTC values.
@@ -14,6 +14,7 @@ from decimal import Decimal
 from enum import StrEnum
 
 from sqlalchemy import (
+    JSON,
     BigInteger,
     CheckConstraint,
     DateTime,
@@ -34,6 +35,8 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from feedback_insights.vocabulary import (
     Channel,
+    ImportSource,
+    ImportStatus,
     Role,
     Sentiment,
     Status,
@@ -96,6 +99,9 @@ class Feedback(Base):
     __table_args__ = (
         CheckConstraint("rating BETWEEN 1 AND 5", name="rating_range"),
         CheckConstraint("sentiment_score BETWEEN -1 AND 1", name="sentiment_score_range"),
+        # The free-text search (MATCH ... AGAINST). InnoDB keeps it up to date on
+        # every insert; a new row is searchable once its transaction commits.
+        Index("ft_feedback_text", "text", mysql_prefix="FULLTEXT"),
         TABLE_ARGS,
     )
 
@@ -104,7 +110,8 @@ class Feedback(Base):
     # company's export has one; MySQL allows any number of NULLs in a UNIQUE index.
     external_id: Mapped[str | None] = mapped_column(String(64), unique=True)
     channel: Mapped[Channel] = mapped_column(str_enum(Channel, "channel"))
-    product: Mapped[str | None] = mapped_column(String(100))
+    # Indexed for the product filter and the list of products the filter offers.
+    product: Mapped[str | None] = mapped_column(String(100), index=True)
     language: Mapped[str] = mapped_column(String(8), server_default="en")
     text: Mapped[str] = mapped_column(Text)
     received_at: Mapped[datetime] = mapped_column(DateTime, index=True)
@@ -130,6 +137,16 @@ class Feedback(Base):
     # Set when a person corrected the tags: the AI never overwrites them again.
     human_reviewed: Mapped[bool] = mapped_column(server_default=false())
 
+    # The import that brought the item; NULL once that job's record is deleted.
+    import_job_id: Mapped[int | None] = mapped_column(
+        ForeignKey("import_job.id", ondelete="SET NULL"), index=True
+    )
+    # SHA-256 of the item's content, set only when the item has no external_id:
+    # then it is the de-duplication key, and the unique index (any number of
+    # NULLs allowed) decides. Items with an external_id are told apart by it, so
+    # two items with different source ids but the same words stay two items.
+    content_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
@@ -146,6 +163,10 @@ class FeedbackTopic(Base):
     __tablename__ = "feedback_topic"
     __table_args__ = (
         CheckConstraint("confidence BETWEEN 0 AND 1", name="confidence_range"),
+        # The topic filter asks "which items have topic X": the primary key starts
+        # with feedback_id, so it cannot answer that; this index can, without
+        # touching the table.
+        Index(None, "topic_id", "feedback_id"),
         TABLE_ARGS,
     )
 
@@ -232,3 +253,47 @@ class LoginFailure(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     ip: Mapped[str] = mapped_column(String(45))
     created_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class ImportJob(Base):
+    """One CSV import and its result. Rows and counts commit together, so a job
+    that is "done" always matches the items it brought."""
+
+    __tablename__ = "import_job"
+    __table_args__ = (TABLE_ARGS,)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    # NULL for the CLI, which runs without a login.
+    created_by: Mapped[int | None] = mapped_column(
+        ForeignKey("app_user.id", ondelete="SET NULL"), index=True
+    )
+    source: Mapped[ImportSource] = mapped_column(str_enum(ImportSource, "source"))
+    filename: Mapped[str | None] = mapped_column(String(255))
+    status: Mapped[ImportStatus] = mapped_column(str_enum(ImportStatus, "status"))
+    rows_total: Mapped[int] = mapped_column(Integer, server_default="0")
+    rows_new: Mapped[int] = mapped_column(Integer, server_default="0")
+    rows_duplicate: Mapped[int] = mapped_column(Integer, server_default="0")
+    rows_invalid: Mapped[int] = mapped_column(Integer, server_default="0")
+    # The first row errors (line, external id, code, message): enough to fix a
+    # file, bounded so a file of 50,000 bad rows does not make a huge row.
+    errors: Mapped[list[dict[str, object]]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class ExportLog(Base):
+    """Every export, with who ran it and with which filters: the export is the
+    one way data leaves the app in bulk."""
+
+    __tablename__ = "export_log"
+    __table_args__ = (TABLE_ARGS,)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    # Kept when the user is deleted (users are only disabled today, but the log
+    # must outlive them either way).
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("app_user.id", ondelete="SET NULL"), index=True
+    )
+    filters: Mapped[dict[str, object]] = mapped_column(JSON)
+    row_count: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime, index=True)

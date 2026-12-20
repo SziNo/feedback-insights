@@ -27,3 +27,17 @@ AUTH_LOGINS = Counter(
     "Login attempts, by result.",
     ["result"],
 )
+
+# Imported rows by result (new, duplicate, invalid): a file that is mostly
+# duplicates or invalid rows shows up here before anyone complains.
+IMPORT_ROWS = Counter(
+    "import_rows_total",
+    "Rows of CSV imports, by result.",
+    ["result"],
+)
+
+# Exports, counted; who exported what is in the export_log table.
+EXPORTS = Counter(
+    "exports_total",
+    "CSV exports of the feedback list.",
+)
