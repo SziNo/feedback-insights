@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from feedback_insights.ai.provider import Provider, tag_items
-from feedback_insights.ai.schema import BatchResult, ItemIn
+from feedback_insights.ai.schema import BatchResult, ItemIn, count_error_kinds
 from feedback_insights.vocabulary import Channel, Sentiment, TopicCode, Urgency
 
 
@@ -200,4 +200,12 @@ def run_eval(
         },
         **score(keys, truth, result),
         "byKind": {kind: _short(score(k, truth, result)) for kind, k in sorted(by_kind.items())},
+        "errorKinds": count_error_kinds(result.errors),
+        # Ids, the item's kind and the reason (error kinds and field paths,
+        # never text), so a failure can be looked up in the sample afterwards.
+        "failedItems": [
+            {"id": key, "kind": truth[key].kind, "reason": result.errors[key]}
+            for key in keys
+            if key in result.errors
+        ],
     }

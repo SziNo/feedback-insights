@@ -270,7 +270,7 @@ def test_a_failed_item_goes_back_to_queued_and_its_message_stays(db: Engine) -> 
     assert queue.deleted == [good_msg]
     failed = row(db, bad)
     assert failed["status"] == "queued"
-    assert failed["last_error"] == "invalid: sentiment"
+    assert failed["last_error"] == "invalid_enum: sentiment"
     assert failed["sentiment"] is None
 
 
@@ -283,7 +283,7 @@ def test_a_failed_provider_call_retries_the_whole_batch(db: Engine) -> None:
     assert outcome.retry == 3
     assert queue.deleted == []
     assert statuses(db, ids) == ["queued"] * 3
-    assert row(db, ids[0])["last_error"] == "batch failed: throttled"
+    assert row(db, ids[0])["last_error"] == "batch_failed: throttled"
 
 
 def test_a_refusing_provider_puts_the_items_back_and_stops_the_round(db: Engine) -> None:
@@ -298,7 +298,7 @@ def test_a_refusing_provider_puts_the_items_back_and_stops_the_round(db: Engine)
         run(db, queue, CountingProvider(raise_error=True, retryable=False), messages)
 
     assert statuses(db, ids) == ["queued"] * 3
-    assert row(db, ids[0])["last_error"] == "batch failed: bedrock: AccessDeniedException"
+    assert row(db, ids[0])["last_error"] == "batch_failed: bedrock: AccessDeniedException"
     # The message of the item with nothing to do is still deleted.
     assert queue.deleted == [messages[3]]
 

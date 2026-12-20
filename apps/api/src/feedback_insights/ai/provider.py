@@ -85,7 +85,7 @@ def tag_items(
     result = BatchResult()
     for batch in _chunks(items, batch_size):
         if result.unavailable is not None:
-            result.errors.update({item.id: f"not tried: {result.unavailable}" for item in batch})
+            result.errors.update({item.id: f"not_tried: {result.unavailable}" for item in batch})
             continue
         try:
             result.merge(provider.tag(batch))
@@ -94,7 +94,7 @@ def tag_items(
                 "batch failed",
                 extra={"size": len(batch), "error": str(exc), "retryable": exc.retryable},
             )
-            result.errors.update({item.id: f"batch failed: {exc}" for item in batch})
+            result.errors.update({item.id: f"batch_failed: {exc}" for item in batch})
             if not exc.retryable:
                 result.unavailable = str(exc)
     return result

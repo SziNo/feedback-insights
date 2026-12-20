@@ -27,7 +27,7 @@ from decimal import Decimal
 from sqlalchemy import Connection, Engine, RowMapping, bindparam, text
 
 from feedback_insights.ai.provider import Provider, tag_items
-from feedback_insights.ai.schema import BatchResult, ItemIn, Tags
+from feedback_insights.ai.schema import BatchResult, ItemIn, Tags, count_error_kinds
 from feedback_insights.db import begin_read_committed
 from feedback_insights.metrics import (
     PROVIDER_CALL_DURATION,
@@ -94,6 +94,8 @@ class BatchOutcome:
     finished: list[Message] = field(default_factory=list)
     # Whether the provider was called at all (something was claimed).
     provider_called: bool = False
+    # Items that failed, by error kind (schema.ERROR_KINDS), for the log.
+    error_kinds: dict[str, int] = field(default_factory=dict)
 
 
 class TimedProvider:
@@ -272,12 +274,13 @@ def process_batch(
                 # An error for this item: back to queued with the reason; the
                 # message is not deleted, so SQS delivers it again, and after the
                 # last delivery moves it to the dead-letter queue.
-                error = result.errors.get(item.id, "no answer")[:ERROR_MAX_CHARS]
+                error = result.errors.get(item.id, "missing_item")[:ERROR_MAX_CHARS]
                 conn.execute(
                     _WRITE_RETRY, {"id": item_id, "claimed": claimed_at, "now": now, "error": error}
                 )
                 outcome.retry += 1
         unavailable = result.unavailable
+        outcome.error_kinds = count_error_kinds(result.errors)
 
     if outcome.finished:
         queue.delete(outcome.finished)
@@ -295,6 +298,7 @@ def process_batch(
             "skipped": outcome.skipped,
             "busy": outcome.busy,
             "invalid": outcome.invalid,
+            "errorKinds": outcome.error_kinds,
             "durationMs": round(duration * 1000),
         },
     )

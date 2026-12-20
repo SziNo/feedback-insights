@@ -210,6 +210,9 @@ its own: a missing or invalid answer fails that item only.
 - **The texts are data, not instructions:** they travel only in the user message, as JSON inside `<items>` tags; the
   system prompt says so, and the only way to answer is the tool. The eval's `injection` rows measure how well this
   holds.
+- **Item errors have a kind** (`missing_item`, `extra_field`, `invalid_enum`, `bad_length`, `cut_off`, `no_tool`, …),
+  then the field paths, never a value: `invalid_enum: sentiment`. The provider's warning and the worker's
+  `batch processed` line count them (`errorKinds`); the eval report lists the failed items with their kind.
 - **Retries** (bedrock): throttling, timeouts and 5xx errors are retried with exponential backoff (full jitter, at most
   20 s per wait), but only while the call still fits into `BEDROCK_CALL_BUDGET_SECONDS`. Access denied, an unknown
   model or a validation error is not retried: the worker puts the batch back, backs off, and after three such
@@ -247,8 +250,8 @@ AI_PROVIDER=bedrock AWS_REGION=eu-west-1 uv run feedback-insights eval --split d
 # then the same with --yes to really call Bedrock
 ```
 
-With Nova Lite the estimate is about $0.04 per 1,000 items (about 1,250 input and 900 output tokens per call of 10
-items, at $0.078 and $0.312 per million); with Haiku 4.5 about $0.70. The prices are not from an official page (AWS's
+With Nova Lite the estimate is about $0.04 per 1,000 items (about 1,730 input and 800 output tokens per call of 10
+items, calibrated on the first paid run; at $0.078 and $0.312 per million); with Haiku 4.5 about $0.70. The prices are not from an official page (AWS's
 pricing page cannot be read by a program), so the real cost is checked in Cost Explorer.
 
 ## The worker

@@ -9,6 +9,7 @@ fails inside the Stubber.
 """
 
 import json
+import logging
 from collections.abc import Iterator, Sequence
 from typing import Any, cast
 
@@ -284,16 +285,37 @@ def test_a_bad_item_fails_alone(stubbed: tuple[BedrockProvider, Stubber]) -> Non
     result = provider.tag([a, b, c])
 
     assert set(result.tags) == {a.id}
-    assert result.errors == {b.id: "invalid: sentiment", c.id: "missing from the answer"}
+    assert result.errors == {b.id: "invalid_enum: sentiment", c.id: "missing_item"}
+
+
+def test_item_errors_are_logged_by_kind_without_text(
+    stubbed: tuple[BedrockProvider, Stubber], caplog: pytest.LogCaptureFixture
+) -> None:
+    provider, stubber = stubbed
+    a, b = items(2)
+    stubber.add_response(
+        "converse", answer({"items": [entry(a.id, priority="high", summary=a.text)]})
+    )
+
+    with caplog.at_level(logging.WARNING, logger="ai"):
+        provider.tag([a, b])
+
+    record = next(r for r in caplog.records if r.getMessage() == "bedrock answer had item errors")
+    assert record.errorKinds == {"extra_field": 1, "missing_item": 1}  # type: ignore[attr-defined]
+    assert record.reasons == ["extra_field: priority", "missing_item"]  # type: ignore[attr-defined]
+    assert a.text not in str(record.__dict__)
 
 
 @pytest.mark.parametrize(
     ("response", "reason"),
     [
-        (answer({"items": [entry("x")]}, stop_reason="max_tokens"), "answer cut off (max_tokens)"),
-        (answer({"items": []}, name="other_tool"), "no tool answer (stopReason tool_use)"),
-        (answer({"rows": []}), "tool answer not in the expected shape"),
-        (answer({"items": "none"}), "tool answer not in the expected shape"),
+        (
+            answer({"items": [entry("x")]}, stop_reason="max_tokens"),
+            "cut_off: stopReason max_tokens",
+        ),
+        (answer({"items": []}, name="other_tool"), "no_tool: stopReason tool_use"),
+        (answer({"rows": []}), "bad_shape"),
+        (answer({"items": "none"}), "bad_shape"),
     ],
 )
 def test_an_unusable_answer_fails_every_item(
@@ -322,7 +344,7 @@ def test_a_text_answer_without_the_tool_fails_every_item(
 
     result = provider.tag(items(1))
 
-    assert result.errors == {"OH-000000": "no tool answer (stopReason end_turn)"}
+    assert result.errors == {"OH-000000": "no_tool: stopReason end_turn"}
 
 
 def test_throttling_is_retried_then_succeeds(stubbed: tuple[BedrockProvider, Stubber]) -> None:
@@ -474,8 +496,10 @@ def test_the_estimate_counts_calls_and_tokens_without_calling() -> None:
     assert usage.input_tokens > 3 * fixed
 
 
-def test_the_hidden_tool_prompt_is_counted_for_claude_only() -> None:
+def test_the_per_call_overhead_depends_on_the_model() -> None:
     batch = items(10)
+    other = estimate_usage(batch, 10, "eu.example-model-v1:0")
     nova = estimate_usage(batch, 10, "eu.amazon.nova-lite-v1:0")
     claude = estimate_usage(batch, 10, "eu.anthropic.claude-haiku-4-5-20251001-v1:0")
-    assert claude.input_tokens - nova.input_tokens == bedrock.ANTHROPIC_TOOL_USE_OVERHEAD_TOKENS
+    assert nova.input_tokens - other.input_tokens == bedrock.NOVA_EXTRA_INPUT_TOKENS_PER_CALL
+    assert claude.input_tokens - other.input_tokens == bedrock.ANTHROPIC_TOOL_USE_OVERHEAD_TOKENS

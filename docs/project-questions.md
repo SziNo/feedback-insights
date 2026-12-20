@@ -709,10 +709,10 @@ reordered.
 <summary>Answer</summary>
 
 With Amazon Nova Lite about $0.04 per 1,000 items before the paid runs, estimated from the requests the code would
-send: about 1,250 input tokens per call of 10 items (the prompt and the tool schema are about 900 of them) and an
-assumed 90 output tokens per item, at $0.078 and $0.312 per million tokens. Those prices are the EU rates of a
+send, calibrated on the first paid run: about 1,730 input tokens per call of 10 items (485 of them a measured
+per-call extra of Nova's) and 80 output tokens per item, at $0.078 and $0.312 per million tokens. Those prices are the EU rates of a
 third-party tracker, because AWS's pricing page cannot be read by a program; they are the higher of the figures found,
-so the estimate errs on the expensive side. About 70 % of the cost is output, which is why the summary is short. The
+so the estimate errs on the expensive side. About 60 % of the cost is output, which is why the summary is short. The
 paid runs report the real tokens, and Szino checks the bill in Cost Explorer. Claude Haiku 4.5 would cost about $0.70
 (Anthropic's hidden tool-use prompt adds 588 input tokens per call, and its price is about 14 times higher).
 
@@ -731,5 +731,19 @@ changed: the tool schema now keeps only `type`, `properties`, `required`, `items
 a subset of JSON Schema (the bounds moved into the prompt, and `parse_batch` still enforces them); and the estimate
 adds Anthropic's hidden tool-use prompt only for a Claude model. The prompt version went from `bedrock-1` to
 `bedrock-2`, since the schema the model sees changed.
+
+</details>
+
+### 8. An injected text makes the model's answer for its item invalid every time. What happens, and is that acceptable?
+
+<details>
+<summary>Answer</summary>
+
+`parse_batch` fails only that item (the others of the batch are written); the worker puts it back, SQS delivers it up
+to five times, then the dead-letter queue and the drain mark it `failed`, with a reason such as
+`extra_field: priority`. That fails closed: no wrong tags, and the item stays visible. The cost is a few more calls'
+worth of one item. The loss is that the complaint is not in the reports until a person tags it (A7). It would not be
+acceptable if one text broke the whole answer (`cut_off`, `no_tool`, `bad_shape`), because then its nine neighbours
+fail with it; the error kind in the log tells which case it is.
 
 </details>

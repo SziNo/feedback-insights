@@ -408,5 +408,11 @@ bad_sort` for relevance without a search.
   is shown by the paid runs (`parse_batch` fails an item that breaks one).
 - **Nova Lite's price is not from an official page:** both AWS pricing pages render the Nova tables with JavaScript.
   The setting uses the higher of the third-party figures found ($0.078 / $0.312); Cost Explorer has the real number.
+- **The first paid run could not say why its one item failed:** the reasons were plain words (`invalid: <fields>`), and
+  the eval report had only the error count. Claude had not thought of the eval as the place where a failure must be
+  explained. Szino asked for error kinds; they are now in the log, the worker line and the report. The failed item is
+  known (the only injection item of the sample), its kind is not.
+- **Szino's pasted message held only the key numbers, not the full report;** the notes say so instead of filling in the
+  rest.
 - The compose run used `.env.example` under a separate project name (`fi-a6check`), taken down with its volume
   afterwards; it rebuilt the local image tags from this branch.

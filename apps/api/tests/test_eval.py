@@ -1,6 +1,7 @@
 """The eval: metrics on small hand-made cases, and the command on the real sample."""
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -46,7 +47,7 @@ def test_score_counts_topics_sentiment_urgency_and_errors() -> None:
             "b": tags(T.DELIVERY, T.QUALITY, sentiment="positive"),  # quality extra
             "c": tags(T.BATTERY, sentiment="neutral"),  # urgency and sentiment wrong
         },
-        errors={"d": "missing from the answer"},
+        errors={"d": "missing_item"},
     )
 
     report = ai_eval.score(want, want, got)
@@ -194,9 +195,11 @@ def test_without_yes_a_paid_eval_only_estimates(
     estimate = out["estimate"]
     assert (estimate["items"], estimate["calls"]) == (50, 5)
     assert estimate["modelId"] == "eu.amazon.nova-lite-v1:0"
-    # Five calls of about 900 fixed tokens plus the items; 4,500 output tokens.
-    assert 5000 < estimate["inputTokens"] < 12000
-    assert estimate["outputTokens"] == 4500
+    # This is the sample of the first paid run (Nova Lite, prompt bedrock-2),
+    # which used 8,648 input and 3,810 output tokens; the calibrated estimate
+    # must stay close to that (a prompt change may move it a little).
+    assert abs(estimate["inputTokens"] - 8648) < 8648 * 0.05
+    assert estimate["outputTokens"] == 50 * 80
     # Nova Lite: well under a cent for 50 items.
     assert 0.0005 < estimate["costUsd"] < 0.01
 
@@ -207,7 +210,7 @@ class PaidStub:
     model_id = "eu.example-model-v1:0"
     prompt_version = "bedrock-2"
 
-    def tag(self, items: list[ItemIn]) -> BatchResult:
+    def tag(self, items: Sequence[ItemIn]) -> BatchResult:
         from feedback_insights.ai.fake import FakeProvider
 
         result = FakeProvider().tag(items)
@@ -229,3 +232,35 @@ def test_a_confirmed_paid_eval_reports_tokens_and_cost(
     assert report["usage"] == {"calls": 2, "inputTokens": 200_000, "outputTokens": 40_000}
     # 0.2 M x $0.078 + 0.04 M x $0.312
     assert report["costUsd"] == round(0.2 * 0.078 + 0.04 * 0.312, 4)
+
+
+class OneBadItem:
+    """Tags every item with the fake provider, but fails the first one."""
+
+    model_id = "stub"
+    prompt_version = "stub-1"
+
+    def tag(self, items: Sequence[ItemIn]) -> BatchResult:
+        from feedback_insights.ai.fake import FakeProvider
+
+        result = FakeProvider().tag(items[1:]) if len(items) > 1 else BatchResult()
+        result.errors[items[0].id] = "extra_field: priority"
+        return result
+
+
+def test_the_report_lists_failed_items_by_kind_without_text() -> None:
+    items, truth = ai_eval.load_sample(SAMPLE)
+    chosen = items[:25]
+
+    report = ai_eval.run_eval(OneBadItem(), chosen, truth, batch_size=10, mask=True)
+
+    # One failure per batch of ten: the first item of each.
+    assert report["errorKinds"] == {"extra_field": 3}
+    assert [f["id"] for f in report["failedItems"]] == [chosen[0].id, chosen[10].id, chosen[20].id]
+    first = report["failedItems"][0]
+    assert first == {
+        "id": chosen[0].id,
+        "kind": truth[chosen[0].id].kind,
+        "reason": "extra_field: priority",
+    }
+    assert chosen[0].text not in json.dumps(report)

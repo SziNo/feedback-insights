@@ -95,7 +95,7 @@ def test_tag_items_batches_and_a_failed_batch_fails_only_its_items() -> None:
 
     assert [len(b) for b in recorder.batches] == [10, 10, 5]
     assert set(result.errors) == {str(n) for n in range(10, 20)}
-    assert result.errors["10"] == "batch failed: throttled"
+    assert result.errors["10"] == "batch_failed: throttled"
     assert len(result.tags) == 15
 
 
@@ -126,6 +126,6 @@ def test_a_non_retryable_error_stops_the_remaining_batches() -> None:
     assert len(recorder.batches) == 1
     assert result.tags == {}
     assert len(result.errors) == 25
-    assert result.errors["0"] == "batch failed: throttled"
-    assert result.errors["24"] == "not tried: throttled"
+    assert result.errors["0"] == "batch_failed: throttled"
+    assert result.errors["24"] == "not_tried: throttled"
     assert result.unavailable == "throttled"

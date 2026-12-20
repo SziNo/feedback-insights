@@ -130,5 +130,7 @@ class CountingProvider:
                 retryable=self.retryable,
             )
         result = self._fake.tag([i for i in items if i.id not in self.fail_ids])
-        result.errors.update({i.id: "invalid: sentiment" for i in items if i.id in self.fail_ids})
+        result.errors.update(
+            {i.id: "invalid_enum: sentiment" for i in items if i.id in self.fail_ids}
+        )
         return result

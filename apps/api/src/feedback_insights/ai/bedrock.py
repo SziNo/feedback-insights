@@ -31,7 +31,14 @@ from botocore.exceptions import BotoCoreError, ClientError, HTTPClientError, NoC
 from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from feedback_insights.ai.provider import ProviderError
-from feedback_insights.ai.schema import BatchResult, ItemIn, ItemTags, Usage, parse_batch
+from feedback_insights.ai.schema import (
+    BatchResult,
+    ItemIn,
+    ItemTags,
+    Usage,
+    count_error_kinds,
+    parse_batch,
+)
 from feedback_insights.metrics import PROVIDER_RETRIES
 from feedback_insights.settings import CONNECT_TIMEOUT_SECONDS
 
@@ -91,17 +98,23 @@ Topic codes:
 """
 
 # Roughly what one item's answer costs in output tokens: the tags plus a short
-# summary. Only for the cost estimate before a paid eval run.
-ESTIMATED_OUTPUT_TOKENS_PER_ITEM = 90
+# summary. Only for the cost estimate before a paid eval run. Calibrated on the
+# first paid run (Nova Lite, dev, 50 items: 3,810 output tokens, 76 per item),
+# rounded up.
+ESTIMATED_OUTPUT_TOKENS_PER_ITEM = 80
 # Output room per item in maxTokens: well above the estimate, so a normal batch
 # is never cut off, and still a hard cap on what one call can cost.
 MAX_TOKENS_PER_ITEM = 200
 MAX_TOKENS_BASE = 200
 # Anthropic adds a hidden system prompt for tool use: 588 tokens for Claude
 # Haiku 4.5 with a forced tool (Anthropic's tool-use page, checked 2026-12-20).
-# Amazon does not publish such a number for Nova; there it is taken as zero,
-# and the first paid run shows the real input tokens.
 ANTHROPIC_TOOL_USE_OVERHEAD_TOKENS = 588
+# Amazon publishes no such number for Nova. Measured instead: the first paid run
+# (Nova Lite, dev, 50 items in 5 calls) used 8,648 input tokens where the
+# character count gave 6,226, so 485 more per call. One run cannot tell a hidden
+# prompt from a denser tokenization of the JSON schema; at the batch size used
+# (10) both give the same estimate.
+NOVA_EXTRA_INPUT_TOKENS_PER_CALL = 485
 # A rough rule for English and JSON text; the estimate is a range, not a bill.
 CHARS_PER_TOKEN = 4
 
@@ -220,6 +233,9 @@ def tool_use_overhead_tokens(model_id: str) -> int:
     # "eu.anthropic.claude-...", "anthropic.claude-...": a Claude model.
     if "anthropic." in model_id:
         return ANTHROPIC_TOOL_USE_OVERHEAD_TOKENS
+    # "eu.amazon.nova-lite-v1:0", "amazon.nova-micro-v1:0": a Nova model.
+    if "amazon.nova" in model_id:
+        return NOVA_EXTRA_INPUT_TOKENS_PER_CALL
     return 0
 
 
@@ -343,19 +359,23 @@ class BedrockProvider:
             output_tokens=response.get("usage", {}).get("outputTokens", 0),
         )
         stop_reason = response.get("stopReason", "unknown")
+        request_id = response.get("ResponseMetadata", {}).get("RequestId")
+        content = response.get("output", {}).get("message", {}).get("content", [])
         # Counts and ids only: the answer may quote a text.
         logger.info(
             "bedrock answered",
             extra={
-                "requestId": response.get("ResponseMetadata", {}).get("RequestId"),
+                "requestId": request_id,
                 "stopReason": stop_reason,
+                # Text blocks besides the tool call: Nova may write some, which
+                # costs output tokens; a stop sequence would cut them off.
+                "textBlocks": sum(1 for block in content if "text" in block),
                 "items": len(items),
                 "inputTokens": usage.input_tokens,
                 "outputTokens": usage.output_tokens,
                 "latencyMs": response.get("metrics", {}).get("latencyMs"),
             },
         )
-        content = response.get("output", {}).get("message", {}).get("content", [])
         tool_input: object = None
         for block in content:
             tool_use = block.get("toolUse")
@@ -366,18 +386,25 @@ class BedrockProvider:
         if stop_reason == "max_tokens":
             # A cut-off tool call is incomplete JSON; nothing in it can be
             # trusted, even the entries that look whole.
-            result = _all_failed(items, "answer cut off (max_tokens)")
+            result = _all_failed(items, "cut_off: stopReason max_tokens")
         elif tool_input is None:
-            result = _all_failed(items, f"no tool answer (stopReason {stop_reason})")
+            result = _all_failed(items, f"no_tool: stopReason {stop_reason}")
         elif not isinstance(tool_input, dict) or not isinstance(tool_input.get("items"), list):
-            result = _all_failed(items, "tool answer not in the expected shape")
+            result = _all_failed(items, "bad_shape")
         else:
             entries = [e for e in tool_input["items"] if isinstance(e, dict)]
             result = parse_batch(items, entries)
         if result.errors:
             logger.warning(
                 "bedrock answer had item errors",
-                extra={"errors": len(result.errors), "items": len(items)},
+                extra={
+                    "errors": len(result.errors),
+                    "items": len(items),
+                    "requestId": request_id,
+                    "errorKinds": count_error_kinds(result.errors),
+                    # Kinds and field paths only (validation_reason): no text.
+                    "reasons": sorted(set(result.errors.values())),
+                },
             )
         result.usage = usage
         return result
