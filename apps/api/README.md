@@ -2,12 +2,13 @@
 
 The backend: one Python package and one container image. The command decides what runs.
 
-| Command                 | What it runs                      | Phase |
-| ----------------------- | --------------------------------- | ----- |
-| `feedback-insights api` | the HTTP API on port 8080         | A1    |
-| `worker`                | the queue worker                  | A5    |
-| `migrate`               | the database migrations (Alembic) | A2    |
-| `digest`                | the weekly digest                 | A7    |
+| Command                      | What it runs                                         | Phase |
+| ---------------------------- | ---------------------------------------------------- | ----- |
+| `feedback-insights api`      | the HTTP API on port 8080                            | A1    |
+| `feedback-insights migrate`  | the database migrations (Alembic), then exits        | A2    |
+| `feedback-insights generate` | writes the sample CSV files (no database, local use) | A2    |
+| `worker`                     | the queue worker                                     | A5    |
+| `digest`                     | the weekly digest                                    | A7    |
 
 ## Endpoints
 
@@ -50,6 +51,40 @@ variable (never its value) and exit code 1.
 | `LOG_LEVEL`           | no       | `INFO`                      | `DEBUG`, `INFO`, `WARNING`, `ERROR`                       |
 | `PORT`                | no       | `8080`                      | the HTTP port                                             |
 
+## Database
+
+Three tables so far; the others (users, imports, corrections, digests) come with the phase whose feature uses them.
+
+| Table            | What                                                                                                                            |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `feedback`       | one item: channel, product, text, `received_at` (UTC), `rating`; its status; the AI's tags with `model_id` and `prompt_version` |
+| `topic`          | the fixed topic list (10 rows, written by the migration)                                                                        |
+| `feedback_topic` | an item's topics, each with `source` (`ai` or `human`) and the AI's `confidence`                                                |
+
+The fixed values (channels, statuses, sentiments, urgencies, topics) are in `vocabulary.py`; the columns are `VARCHAR`
+with a `CHECK` constraint, so the database itself refuses anything else. All times are UTC: every connection sets its
+session time zone to `+00:00`.
+
+**Migrations** run only with `feedback-insights migrate` (a Kubernetes Job on the platform, a one-off service in
+compose), never at app start. A MySQL lock (`GET_LOCK`) makes a second run wait for the first. A new migration:
+
+```bash
+cd apps/api
+# change models.py, then, against a database at the current head:
+uv run --env-file .env alembic revision --autogenerate --rev-id 0002 -m "what changed"
+# read and tidy the generated file; the tests check that models and migrations agree
+```
+
+## Sample data
+
+`feedback-insights generate` writes `sample-data/`: the import CSV, its ground truth and a deliberately broken CSV.
+Seeded and reproducible; the files and their columns are described in [`sample-data/README.md`](sample-data/README.md).
+
+```bash
+uv run feedback-insights generate                      # seed 42, end date 2026-11-30, 4,000 items
+uv run feedback-insights generate --seed 7 --count 500 --end-date 2026-05-31 --out-dir /tmp/other
+```
+
 ## Logs
 
 JSON, one object per line, on stdout. Every line has `time`, `level`, `logger`, `message`.
@@ -83,7 +118,7 @@ With Docker, from the repository root (MySQL and the API):
 
 ```bash
 cp .env.example .env        # then change the passwords
-docker compose up --build
+docker compose up --build   # migrate runs once, then the api starts
 curl localhost:8080/readyz
 ```
 
@@ -92,6 +127,7 @@ Without Docker for the API (needs [uv](https://docs.astral.sh/uv/) and a MySQL, 
 ```bash
 cd apps/api
 cp .env.example .env
+uv run --env-file .env feedback-insights migrate
 uv run --env-file .env feedback-insights api
 ```
 

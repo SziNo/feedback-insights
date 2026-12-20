@@ -1,0 +1,151 @@
+"""The database tables (SQLAlchemy 2, typed).
+
+Only the core of the domain lives here so far: feedback items, the fixed topic list
+and the link between them. The other tables (users, imports, corrections, digests)
+are added in the phase whose feature uses them, each with its own migration.
+
+All times are UTC. MySQL DATETIME holds no time zone, so every connection sets its
+session time zone to UTC (see db.py) and the code only writes UTC values.
+"""
+
+from datetime import datetime
+from decimal import Decimal
+from enum import StrEnum
+
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    Enum,
+    ForeignKey,
+    MetaData,
+    Numeric,
+    SmallInteger,
+    String,
+    Text,
+    false,
+    func,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+from feedback_insights.vocabulary import Channel, Sentiment, Status, TopicSource, Urgency
+
+# Fixed constraint names: a later migration that drops or changes a constraint has
+# to know its name, and MySQL's generated names differ between versions.
+NAMING_CONVENTION = {
+    "ix": "ix_%(table_name)s_%(column_0_N_name)s",
+    "uq": "uq_%(table_name)s_%(column_0_N_name)s",
+    "ck": "ck_%(table_name)s_%(constraint_name)s",
+    "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
+    "pk": "pk_%(table_name)s",
+}
+
+# Stated per table, so the tables do not depend on the server's defaults (an RDS
+# parameter group may differ from the local container). utf8mb4: emoji and every
+# language fit; 0900_ai_ci: MySQL's current Unicode collation, case-insensitive.
+TABLE_ARGS = {
+    "mysql_engine": "InnoDB",
+    "mysql_charset": "utf8mb4",
+    "mysql_collate": "utf8mb4_0900_ai_ci",
+}
+
+
+def str_enum[E: StrEnum](enum: type[E], name: str) -> Enum:
+    # A VARCHAR with a CHECK constraint, not a native MySQL ENUM: adding a value to
+    # a native ENUM is an ALTER TABLE, and it sorts by position, not by name.
+    # values_callable stores the lowercase value ("app_review"), not the member
+    # name ("APP_REVIEW"), so the database holds what the CSV and the API use.
+    return Enum(
+        enum,
+        name=name,
+        native_enum=False,
+        create_constraint=True,
+        length=max(len(member.value) for member in enum),
+        values_callable=lambda members: [member.value for member in members],
+        validate_strings=True,
+    )
+
+
+class Base(DeclarativeBase):
+    metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
+
+class Topic(Base):
+    __tablename__ = "topic"
+    __table_args__ = TABLE_ARGS
+
+    # Small, fixed ids: the rows are written by the migration, not by the app.
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, autoincrement=False)
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    label: Mapped[str] = mapped_column(String(64))
+
+
+class Feedback(Base):
+    __tablename__ = "feedback"
+    __table_args__ = (
+        CheckConstraint("rating BETWEEN 1 AND 5", name="rating_range"),
+        CheckConstraint("sentiment_score BETWEEN -1 AND 1", name="sentiment_score_range"),
+        TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    # The id the item had in the source system. Optional, because not every
+    # company's export has one; MySQL allows any number of NULLs in a UNIQUE index.
+    external_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+    channel: Mapped[Channel] = mapped_column(str_enum(Channel, "channel"))
+    product: Mapped[str | None] = mapped_column(String(100))
+    language: Mapped[str] = mapped_column(String(8), server_default="en")
+    text: Mapped[str] = mapped_column(Text)
+    received_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    # Stars (1-5) from app reviews and surveys; NULL elsewhere.
+    rating: Mapped[int | None] = mapped_column(SmallInteger)
+
+    # The processing state; indexed because the worker and the dashboard look
+    # items up by it.
+    status: Mapped[Status] = mapped_column(
+        str_enum(Status, "status"), server_default=Status.NEW.value, index=True
+    )
+
+    # The AI's tags: NULL until the item is processed.
+    sentiment: Mapped[Sentiment | None] = mapped_column(str_enum(Sentiment, "sentiment"))
+    sentiment_score: Mapped[Decimal | None] = mapped_column(Numeric(4, 3))
+    urgency: Mapped[Urgency | None] = mapped_column(str_enum(Urgency, "urgency"))
+    summary: Mapped[str | None] = mapped_column(String(300))
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # Which model and which prompt produced the tags, so a reprocessing after a
+    # change can pick exactly the items tagged by the old version.
+    model_id: Mapped[str | None] = mapped_column(String(128))
+    prompt_version: Mapped[str | None] = mapped_column(String(32))
+    # Set when a person corrected the tags: the AI never overwrites them again.
+    human_reviewed: Mapped[bool] = mapped_column(server_default=false())
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+    topic_links: Mapped[list[FeedbackTopic]] = relationship(
+        back_populates="feedback", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+
+class FeedbackTopic(Base):
+    """One topic of one item, and who set it: the AI (with a confidence) or a person."""
+
+    __tablename__ = "feedback_topic"
+    __table_args__ = (
+        CheckConstraint("confidence BETWEEN 0 AND 1", name="confidence_range"),
+        TABLE_ARGS,
+    )
+
+    # The database deletes the links with the item, even if a delete bypasses the ORM.
+    feedback_id: Mapped[int] = mapped_column(
+        ForeignKey("feedback.id", ondelete="CASCADE"), primary_key=True
+    )
+    topic_id: Mapped[int] = mapped_column(ForeignKey("topic.id"), primary_key=True)
+    source: Mapped[TopicSource] = mapped_column(str_enum(TopicSource, "source"))
+    # NULL for a person's tag: a person does not give a confidence.
+    confidence: Mapped[Decimal | None] = mapped_column(Numeric(4, 3))
+
+    feedback: Mapped[Feedback] = relationship(back_populates="topic_links")
+    topic: Mapped[Topic] = relationship()

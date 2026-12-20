@@ -16,9 +16,11 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import make_url
+from sqlalchemy import Engine, make_url, text
 
+from feedback_insights import migrate
 from feedback_insights.app import create_app
+from feedback_insights.db import create_db_engine
 from feedback_insights.settings import Settings
 
 # The base environment of a valid configuration; tests override single values.
@@ -82,3 +84,23 @@ def app(make_settings: Callable[..., Settings]) -> FastAPI:
 def client(app: FastAPI) -> Iterator[TestClient]:
     with make_client(app) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def mysql_engine(
+    make_settings: Callable[..., Settings], mysql_env: dict[str, str]
+) -> Iterator[Engine]:
+    engine = create_db_engine(make_settings(**mysql_env))
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def db(mysql_engine: Engine) -> Iterator[Engine]:
+    """A database at the newest schema, with no feedback rows before and after the test."""
+    migrate.upgrade(mysql_engine)
+    with mysql_engine.begin() as conn:
+        conn.execute(text("DELETE FROM feedback"))
+    yield mysql_engine
+    with mysql_engine.begin() as conn:
+        conn.execute(text("DELETE FROM feedback"))
