@@ -90,3 +90,15 @@ correct, and what went wrong. Short and honest.
   did nothing; the change was then made with a short Python script.
 - zizmor ran locally only in `--offline` mode (Claude Code does not read Szino's GitHub token); its online checks run
   in CI.
+
+### The ruleset, applied
+
+- Applied after Szino's OK with `gh api --method POST repos/SziNo/feedback-insights/rulesets --input
+  .github/rulesets/main.json`, once CI had run green on the A1 pull request.
+- Read back from the API:
+  - `enforcement: active`;
+  - target `~DEFAULT_BRANCH`, no bypass actors;
+  - rules `deletion`, `non_fast_forward`, `pull_request` (0 approvals, threads must be resolved) and
+    `required_status_checks` (`backend`, `image`, `lint`, each bound to GitHub Actions `15368`, strict).
+- The branch view (`/rules/branches/main`) lists the same four rules for `main`.
+- No test push was made.
