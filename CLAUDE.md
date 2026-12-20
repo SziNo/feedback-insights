@@ -23,14 +23,15 @@ If the two disagree, the notes win (they are newer).
 
 ## Checks before every pull request
 
-| Area              | Checks                                                                             |
-| ----------------- | ---------------------------------------------------------------------------------- |
-| backend           | `ruff check`, `ruff format --check`, `pytest` against a real MySQL 9.7, type hints |
-| frontend          | `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`                   |
-| Docker            | the image builds, runs as a non-root user and starts                               |
-| workflows         | `actionlint`, `uvx zizmor` clean                                                   |
-| Markdown and YAML | `npx --yes prettier@3 --check`                                                     |
+| Area              | Checks                                                                                  |
+| ----------------- | --------------------------------------------------------------------------------------- |
+| backend           | `ruff check`, `ruff format --check`, `mypy` (strict), `pytest` against a real MySQL 9.7 |
+| frontend          | `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`                        |
+| Docker            | the image builds, runs as a non-root user and starts                                    |
+| workflows         | `actionlint`, `uvx zizmor` clean                                                        |
+| Markdown and YAML | `npx --yes prettier@3 --check`                                                          |
 
+The same checks run in CI (`.github/workflows/ci.yml`); the `main` ruleset requires them.
 Report results honestly: a check that could not run is "not run" with the reason, never "passed".
 
 ## Documentation, in every pull request

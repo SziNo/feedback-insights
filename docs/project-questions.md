@@ -86,3 +86,87 @@ stays valid until it expires, and kept in the browser's storage it is readable b
 tool the JWT's benefit (no database lookup) does not matter.
 
 </details>
+
+---
+
+## Phase A1: backend skeleton, minimal CI, ruleset
+
+### 1. Why does `/healthz` not check the database, when `/readyz` does?
+
+<details>
+<summary>Answer</summary>
+
+Kubernetes treats the two probes differently. A failing liveness probe (`/healthz`) restarts the container; a failing
+readiness probe (`/readyz`) only takes the pod out of the Service. If `/healthz` checked the database, a short RDS
+outage would make Kubernetes restart every API pod at once, which helps nothing and makes the recovery slower. The
+process is alive; it just cannot serve yet.
+
+</details>
+
+### 2. Why are `/healthz`, `/readyz` and `/metrics` not under `/api`?
+
+<details>
+<summary>Answer</summary>
+
+CloudFront sends only `/api/*` to the backend. Endpoints outside `/api` are therefore reachable only inside the
+cluster, by the probes and by Prometheus. Under `/api`, `/metrics` would be public, and it tells an attacker which
+routes exist and how busy they are.
+
+</details>
+
+### 3. A client sends `X-Forwarded-For: 1.2.3.4`. When does the request log show `1.2.3.4`?
+
+<details>
+<summary>Answer</summary>
+
+Only when the request came through a trusted proxy (an address in `TRUSTED_PROXY_CIDRS`) and `1.2.3.4` is the
+right-most untrusted entry of the chain. If the client connects directly from a public address, the header is ignored
+and the log shows the real peer address. If the client puts a fake address at the left of a real chain, the walk from
+the right stops at the address our load balancer added, before reaching the fake one.
+
+</details>
+
+### 4. What would go wrong if the metrics used the raw path (`/api/items/17`) as the `route` label?
+
+<details>
+<summary>Answer</summary>
+
+Every different id would create a new time series. With thousands of feedback items, Prometheus' memory and the
+dashboards' queries would grow without limit (a "cardinality explosion"). The route template (`/api/items/{item_id}`)
+keeps one series per endpoint; unknown paths share `unmatched`, so even a scanner trying random URLs adds no series.
+
+</details>
+
+### 5. Why does the smoke test point the app at a "database" that never answers?
+
+<details>
+<summary>Answer</summary>
+
+To test the graceful shutdown, a request must still be running when SIGTERM arrives. With a hanging database, `/readyz`
+waits for the driver's timeout (10 seconds), and that is the request in flight. The test checks that the request
+still gets its response (503), and that the process then exits with code 0 within 25 seconds. A real MySQL answers in
+milliseconds, so there would be nothing to drain.
+
+</details>
+
+### 6. Why are the required checks bound to `integration_id: 15368`?
+
+<details>
+<summary>Answer</summary>
+
+A status check is just a name and a state, and anything with write access to commit statuses could report "backend:
+success". Binding the check to the GitHub Actions app (id 15368) means only a result reported by GitHub Actions counts,
+so the checks cannot be faked by another app or a token.
+
+</details>
+
+### 7. Why was the ruleset checked by reading it back from the API, not by trying a push to `main`?
+
+<details>
+<summary>Answer</summary>
+
+A test push is only harmless if the ruleset works. If it was set up wrong, the "test" would really put a commit on
+`main`, which is exactly what the ruleset should prevent. Reading the ruleset back (`enforcement: active` and the four
+rules present) checks the same thing without that risk.
+
+</details>

@@ -1,0 +1,60 @@
+# Local development. It grows phase by phase: ElasticMQ and the worker come in A5,
+# the gateway and the frontend in A9.
+#
+#   cp .env.example .env    # then change the passwords
+#   docker compose up --build
+#   curl localhost:8080/readyz
+
+services:
+  mysql:
+    image: mysql:9.7@sha256:2649e23cc0ddb47550b1d4159662390e43a2326a190ae40365479ef94bded9c0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set it in .env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:?set it in .env}
+      MYSQL_USER: ${MYSQL_USER:?set it in .env}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set it in .env}
+    command:
+      [
+        "--character-set-server=utf8mb4",
+        "--collation-server=utf8mb4_0900_ai_ci",
+      ]
+    ports:
+      # Only on this machine, not on the network.
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: ./apps/api
+    command: ["api"]
+    environment:
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_NAME: ${DB_NAME:?set it in .env}
+      DB_USER: ${DB_USER:?set it in .env}
+      DB_PASSWORD: ${DB_PASSWORD:?set it in .env}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "127.0.0.1:8080:8080"
+    # The same limits as on the platform: read-only root, only /tmp writable,
+    # no Linux capabilities.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+volumes:
+  mysql-data:
