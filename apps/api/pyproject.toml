@@ -33,8 +33,8 @@ dev = [
     "pytest>=9.2,<10",
     # The test client of Starlette; httpx2 replaces the deprecated httpx there.
     "httpx2>=2.18,<3",
-    # Types for the SQS client, so mypy --strict checks the boto3 calls.
-    "types-boto3[sqs]>=1.44,<2",
+    # Types for the SQS and Bedrock clients, so mypy --strict checks the boto3 calls.
+    "types-boto3[bedrock-runtime,sqs]>=1.44,<2",
 ]
 
 [build-system]

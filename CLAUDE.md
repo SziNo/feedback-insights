@@ -34,6 +34,11 @@ If the two disagree, the notes win (they are newer).
 The same checks run in CI (`.github/workflows/ci.yml`); the `main` ruleset requires them.
 Report results honestly: a check that could not run is "not run" with the reason, never "passed".
 
+- **Never pipe a check's output without `set -o pipefail`** (or without saving `$?` / `${PIPESTATUS[0]}` first):
+  `pytest | tail` exits 0 even when the tests fail. This hid a failing run twice in A6.
+- **Commit only after an explicit "all green"**: every check above run, each exit code seen and stated as 0. A check
+  that failed, flaked or was skipped means no commit until it is fixed or reported to Szino.
+
 ## Documentation, in every pull request
 
 - `docs/project-notes.md`: what was built, why (decisions with rejected alternatives), how it works (short excerpts),

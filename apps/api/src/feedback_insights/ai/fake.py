@@ -10,7 +10,7 @@ so it says nothing about prompt injection either; that test belongs to Bedrock.
 import re
 from collections.abc import Sequence
 
-from feedback_insights.ai.schema import BatchResult, ItemIn, Tags, TopicTag
+from feedback_insights.ai.schema import BatchResult, ItemIn, Tags, TopicTag, Usage
 from feedback_insights.vocabulary import TOPIC_LABELS, Sentiment, TopicCode, Urgency
 
 T = TopicCode
@@ -242,4 +242,4 @@ class FakeProvider:
     prompt_version = "fake-1"
 
     def tag(self, items: Sequence[ItemIn]) -> BatchResult:
-        return BatchResult(tags={item.id: tag_one(item) for item in items})
+        return BatchResult(tags={item.id: tag_one(item) for item in items}, usage=Usage(calls=1))

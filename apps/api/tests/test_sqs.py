@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 from sqlalchemy import Engine
@@ -33,13 +34,14 @@ class Queues:
     dlq: SqsQueue
     main_url: str
     dlq_url: str
+    client: Any
 
 
 @pytest.fixture
 def queues(sqs_endpoint: str) -> Iterator[Queues]:
     """A fresh main queue and dead-letter queue per test, with a redrive policy
     of MAX_RECEIVES deliveries, as Terraform will create them."""
-    client = make_sqs_client("eu-central-1")
+    client = make_sqs_client("eu-west-1")
     name = f"test-{uuid.uuid4().hex[:12]}"
     dlq_url = client.create_queue(QueueName=f"{name}-dlq")["QueueUrl"]
     dlq_arn = client.get_queue_attributes(QueueUrl=dlq_url, AttributeNames=["QueueArn"])[
@@ -49,13 +51,49 @@ def queues(sqs_endpoint: str) -> Iterator[Queues]:
     main_url = client.create_queue(
         QueueName=name, Attributes={"RedrivePolicy": json.dumps(policy)}
     )["QueueUrl"]
-    yield Queues(SqsQueue(client, main_url), SqsQueue(client, dlq_url), main_url, dlq_url)
+    yield Queues(SqsQueue(client, main_url), SqsQueue(client, dlq_url), main_url, dlq_url, client)
     client.delete_queue(QueueUrl=main_url)
     client.delete_queue(QueueUrl=dlq_url)
 
 
 def receive_soon(queue: SqsQueue, visibility: int = 30, wait: int = 1) -> list[Message]:
     return queue.receive(10, wait_seconds=wait, visibility_seconds=visibility)
+
+
+# How long a test waits for something ElasticMQ does on its own time: a message
+# coming back after its visibility timeout, or moving to the dead-letter queue.
+# ElasticMQ does not do these to the millisecond (a fixed sleep of 1.2 s after a
+# 1 s visibility failed about 1 run in 4), so the tests poll until a deadline
+# instead; when all is well they return as soon as it has happened.
+DEADLINE_SECONDS = 15
+
+
+def receive_again(queue: SqsQueue, visibility: int) -> list[Message]:
+    """Poll until a hidden message is delivered again, or fail at the deadline."""
+    deadline = time.monotonic() + DEADLINE_SECONDS
+    while time.monotonic() < deadline:
+        received = receive_soon(queue, visibility=visibility, wait=1)
+        if received:
+            return received
+    pytest.fail(f"no message came back within {DEADLINE_SECONDS} s")
+
+
+def wait_until_dead(queues: Queues) -> None:
+    """Poll until the message has moved to the dead-letter queue.
+
+    A message over its receive limit moves when a receive finds it visible
+    again; an empty receive alone cannot tell "moved" from "still hidden", so
+    the dead-letter queue's count decides. Nothing may be delivered meanwhile:
+    that would be one delivery too many."""
+    deadline = time.monotonic() + DEADLINE_SECONDS
+    while time.monotonic() < deadline:
+        assert receive_soon(queues.main, visibility=1, wait=1) == []
+        attributes = queues.client.get_queue_attributes(
+            QueueUrl=queues.dlq_url, AttributeNames=["ApproximateNumberOfMessages"]
+        )["Attributes"]
+        if int(attributes["ApproximateNumberOfMessages"]) >= 1:
+            return
+    pytest.fail(f"the message did not reach the dead-letter queue within {DEADLINE_SECONDS} s")
 
 
 def test_send_receive_delete(queues: Queues) -> None:
@@ -82,8 +120,7 @@ def test_a_received_message_is_hidden_until_its_visibility_ends(queues: Queues) 
     # Hidden from every other consumer for the visibility timeout ...
     assert queues.main.receive(10, wait_seconds=0, visibility_seconds=1) == []
     # ... then delivered again, with a higher receive count.
-    time.sleep(1.5)
-    [again] = receive_soon(queues.main, visibility=30)
+    [again] = receive_again(queues.main, visibility=30)
     assert again.body == first.body
     assert again.receive_count == 2
 
@@ -100,16 +137,15 @@ def test_after_the_last_delivery_the_message_moves_to_the_dead_letter_queue(
 ) -> None:
     queues.main.send_batch({"7": message.encode(7)})
     for _ in range(MAX_RECEIVES):
-        assert len(receive_soon(queues.main, visibility=1)) == 1
-        time.sleep(1.2)
-    # The next receive finds the message over its limit and moves it.
-    assert receive_soon(queues.main, visibility=1) == []
+        assert len(receive_again(queues.main, visibility=1)) == 1
+    # The next receive that finds it visible moves it instead of delivering it.
+    wait_until_dead(queues)
     [dead] = receive_soon(queues.dlq)
     assert message.decode(dead.body) == 7
 
 
 def test_the_redrive_policy_is_read(queues: Queues) -> None:
-    client = make_sqs_client("eu-central-1")
+    client = make_sqs_client("eu-west-1")
     assert max_receive_count(client, queues.main_url) == MAX_RECEIVES
     assert max_receive_count(client, queues.dlq_url) is None
 
@@ -120,7 +156,7 @@ def test_an_unreachable_queue_fails_fast(
     # Nothing listens on port 1. The short timeouts and two attempts bound the
     # wait, so a dispatcher never holds its row locks for long.
     monkeypatch.setenv("AWS_ENDPOINT_URL_SQS", "http://127.0.0.1:1")
-    queue = SqsQueue(make_sqs_client("eu-central-1"), "http://127.0.0.1:1/000000000000/x")
+    queue = SqsQueue(make_sqs_client("eu-west-1"), "http://127.0.0.1:1/000000000000/x")
     start = time.monotonic()
     with pytest.raises(QueueError) as excinfo:
         queue.send_batch({"1": message.encode(1)})
@@ -195,7 +231,7 @@ def test_an_item_that_always_fails_ends_as_failed(db: Engine, queues: Queues) ->
     provider = CountingProvider(fail_ids={str(item)})
 
     for _ in range(MAX_RECEIVES):
-        received = receive_soon(queues.main, visibility=1)
+        received = receive_again(queues.main, visibility=1)
         assert len(received) == 1
         clock.advance(seconds=2)
         process_batch(
@@ -210,8 +246,7 @@ def test_an_item_that_always_fails_ends_as_failed(db: Engine, queues: Queues) ->
             mask=True,
         )
         assert statuses(db, [item]) == ["queued"]
-        time.sleep(1.2)
-    assert receive_soon(queues.main, visibility=1) == []  # moved to the dead-letter queue
+    wait_until_dead(queues)
 
     assert drain(db, queues.dlq, now=clock(), visibility_seconds=30) == 1
     failed = row(db, item)

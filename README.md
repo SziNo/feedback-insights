@@ -25,14 +25,15 @@ import → MySQL (status: new) → the worker's dispatcher → SQS (one message 
 ```
 
 The API never touches the queue: the worker's dispatcher sends a message for every new item (the `new` status is the
-outbox). The frontend (A8) and the Bedrock provider (A6) are still to come.
+outbox). The `bedrock` provider tags with a model on Amazon Bedrock (Amazon Nova Lite by default, EU inference profile); the
+frontend (A8) is still to come.
 
 | Part     | Choice                                                                                        |
 | -------- | --------------------------------------------------------------------------------------------- |
 | backend  | Python 3.14, FastAPI, Pydantic v2, SQLAlchemy 2, Alembic                                      |
 | database | MySQL 9.7 LTS, FULLTEXT search                                                                |
 | queue    | Amazon SQS with a dead-letter queue; locally ElasticMQ                                        |
-| AI       | a swappable provider: `fake` (keyword-based, free, local) or `bedrock` (Claude Haiku 4.5, EU) |
+| AI       | a swappable provider: `fake` (keyword-based, free, local) or `bedrock` (Amazon Nova Lite, EU) |
 | frontend | React, TypeScript, Vite, TanStack Query, a chart library                                      |
 
 One container image runs as `api`, `worker`, `migrate` or `digest`. The app is built to run later on an EKS platform
@@ -49,7 +50,7 @@ Kubernetes manifests, deploy) will live in a separate repository made from that 
 | A3    | login and the two roles (admin, analyst)                                  | done            |
 | A4    | import, list with filters, full-text search, export                       | done            |
 | A5    | the provider interface, the `fake` provider, masking, queue, worker, eval | done (A5a, A5b) |
-| A6    | the `bedrock` provider                                                    |                 |
+| A6    | the `bedrock` provider                                                    | done            |
 | A7    | human corrections, reprocessing, the weekly digest                        |                 |
 | A8    | the frontend                                                              |                 |
 | A9    | the full `docker compose`, Dependabot                                     |                 |

@@ -167,6 +167,12 @@ Four additions after the plan was approved:
 
 ### Changed from the approved plan
 
+- **The default model became Amazon Nova Lite** (Szino's decision during the phase): Anthropic models on Bedrock need a
+  use case form, and the account is a student account that is not Szino's. Szino's first paid try with Haiku 4.5 ended
+  with `ResourceNotFoundException`, not retried, nothing billed. Claude checked Nova's tool support (forced `tool`
+  choice, the JSON Schema subset) and the EU profile on AWS's pages, cut the tool schema down to portable keywords,
+  and made the estimate's hidden-prompt count depend on the model; Haiku 4.5 stays documented as the alternative.
+
 - **The CSRF token is stored plainly, not hashed.** The plan said hashed, but then `GET /api/auth/me` could not return
   it. Claude Code decided this without asking and wrote the reason in the notes; Szino should check it in the review.
 - **No "last active admin" check.** Writing the tests showed it could never fire through the API. A row lock against
@@ -215,6 +221,12 @@ Four additions after the plan was approved:
 
 ### Changed from the approved plan
 
+- **The default model became Amazon Nova Lite** (Szino's decision during the phase): Anthropic models on Bedrock need a
+  use case form, and the account is a student account that is not Szino's. Szino's first paid try with Haiku 4.5 ended
+  with `ResourceNotFoundException`, not retried, nothing billed. Claude checked Nova's tool support (forced `tool`
+  choice, the JSON Schema subset) and the EU profile on AWS's pages, cut the tool schema down to portable keywords,
+  and made the estimate's hidden-prompt count depend on the model; Haiku 4.5 stays documented as the alternative.
+
 - **The export is batched by `LIMIT/OFFSET` in one transaction**, not streamed with `yield_per`. The plan's version lost
   every row after the first 500 (see below).
 - **`broken.csv` gives 4 new, 1 duplicate and 12 invalid rows**, not "13 invalid, 3 new" as the plan's verification
@@ -260,6 +272,12 @@ bad_sort` for relevance without a search.
 
 ### Changed from the approved plan
 
+- **The default model became Amazon Nova Lite** (Szino's decision during the phase): Anthropic models on Bedrock need a
+  use case form, and the account is a student account that is not Szino's. Szino's first paid try with Haiku 4.5 ended
+  with `ResourceNotFoundException`, not retried, nothing billed. Claude checked Nova's tool support (forced `tool`
+  choice, the JSON Schema subset) and the EU profile on AWS's pages, cut the tool schema down to portable keywords,
+  and made the estimate's hidden-prompt count depend on the model; Haiku 4.5 stays documented as the alternative.
+
 - **The schema is not strict as a whole.** Strict mode would refuse `"negative"` for an enum from a Python dict, which
   is Bedrock's answer format. Only numbers, the summary and the id are strict.
 - **Zero topics are allowed** (the plan did not say); forcing a topic would make wrong tags.
@@ -294,6 +312,12 @@ bad_sort` for relevance without a search.
 
 ### Changed from the approved plan
 
+- **The default model became Amazon Nova Lite** (Szino's decision during the phase): Anthropic models on Bedrock need a
+  use case form, and the account is a student account that is not Szino's. Szino's first paid try with Haiku 4.5 ended
+  with `ResourceNotFoundException`, not retried, nothing billed. Claude checked Nova's tool support (forced `tool`
+  choice, the JSON Schema subset) and the EU profile on AWS's pages, cut the tool schema down to portable keywords,
+  and made the estimate's hidden-prompt count depend on the model; Haiku 4.5 stays documented as the alternative.
+
 - **No new index.** The plan replaced the index on `status` with `(status, status_changed_at)`; the two-dispatcher test
   failed, because MySQL then sorted and locked every `new` row. The index on `status` (really `(status, id)`) serves
   both queries, so `0004` only adds two columns.
@@ -319,3 +343,86 @@ bad_sort` for relevance without a search.
   fragile for a small gain.
 - The compose runs used `.env.example` under a separate project name (`fi-a5b-e2e`), which was taken down with its
   volume afterwards. They rebuilt the `feedback-insights-api:local` tag from this branch.
+
+## Phase A6: the bedrock provider
+
+### Done on its own
+
+- Planned A6 from the notes of A5a and A5b (the provider call must fit into the visibility timeout; throttling belongs
+  to the provider) and asked one question: how the paid eval results reach the pull request.
+- Checked the facts the code depends on before writing it, on AWS's model card for Haiku 4.5 and Anthropic's pages:
+  the `eu.` profile ID, that `eu-west-1` is one of its source Regions and where it routes, that `bedrock-runtime` takes
+  no bare model ID for it, the 4,096-token cache minimum (so no caching), and the 10 % price premium of geographic
+  profiles.
+- Wrote its own retry loop under a time budget instead of botocore's retry modes, and a settings rule that ties the
+  budget to the visibility timeout.
+- Checked the new code with eleven deliberate mutations; each broke at least one test.
+- Ran the image's smoke test, the eval in the read-only image (fake, and bedrock without `--yes`), and the whole sample
+  through compose with the fake provider.
+
+### Corrected or added by Szino
+
+- **Before the plan:** Szino runs every paid command in Szino's own terminal and pastes the result; the eval prints the
+  estimated cost first and calls only with `--yes`, with a cap on the items (1,000); the prompt is tuned on one sample
+  and reported on another, untouched one, and both results go into the notes, named.
+- **After the plan:** `AWS_REGION=eu-west-1` everywhere (where Szino checked model access and where the platform
+  runs), not `eu-central-1`; check whether the `eu.` profile costs the same as the list price, and if unclear, say so
+  and check the real cost in Cost Explorer; optionally, a `/readyz` signal after repeated refusals (built now).
+
+### Changed from the approved plan
+
+- **The default model became Amazon Nova Lite** (Szino's decision during the phase): Anthropic models on Bedrock need a
+  use case form, and the account is a student account that is not Szino's. Szino's first paid try with Haiku 4.5 ended
+  with `ResourceNotFoundException`, not retried, nothing billed. Claude checked Nova's tool support (forced `tool`
+  choice, the JSON Schema subset) and the EU profile on AWS's pages, cut the tool schema down to portable keywords,
+  and made the estimate's hidden-prompt count depend on the model; Haiku 4.5 stays documented as the alternative.
+
+- **The Region** became `eu-west-1` in every file that named one, ElasticMQ's config and the tests included.
+- **`/readyz` answers 503 after three refusals in a row,** which the plan had not had.
+- **Two more refusals that are not retried:** missing credentials and a used-up service quota (`ServiceQuotaExceeded`):
+  no retry within one call fixes either.
+- **Different seeds became fixed halves:** the plan already said why (two random samples overlap); Szino's request was
+  for different seeds.
+
+### Unsure or wrong
+
+- **Wrote the hidden tool-use prompt as 313 tokens from memory;** Anthropic's tool-use page says 588 for Haiku 4.5 with
+  a forced tool (313 was an older model's). Found it while writing the notes, fixed the constant; the estimate moved
+  from $0.68 to $0.71 per 1,000 items.
+- **The price comes from Anthropic's page, not AWS's:** AWS's pricing page is rendered by JavaScript and could not be
+  read. Szino checks the real cost in Cost Explorer.
+- **The stub tests prove the request's shape and the code's handling of answers, not the model's behaviour.** Whether
+  Haiku 4.5 follows the forced tool through Converse, keeps `temperature` 0, and ignores the injected instructions is
+  shown only by Szino's runs.
+- **A loop test spun forever under one mutation** (the worker not raising on a refusal): the queue in that test never
+  ran dry of rounds. It now stops itself after a few receives and fails instead.
+- **Every boto3 client in the tests took two seconds:** without credentials botocore asked the EC2 metadata endpoint.
+  The bedrock tests now disable that lookup and point the AWS config files at `/dev/null`.
+- **Committed after a failing full test run:** the command piped `pytest` into `tail`, so the failure did not stop the
+  `git commit` after it. Nothing was pushed; the failure was investigated before going on, and the commit was amended.
+- **A flaky ElasticMQ test (from A5b) showed up:** about 1 run in 4 of `test_sqs.py`, with the old Region as well, and
+  in a test that runs no A6 code. Claude first only lengthened a long poll, which did not help, and reported it as not
+  understood. At Szino's request it was fixed at the end: the real cause was an empty receive read as "the message
+  moved to the dead-letter queue" when it only meant "still hidden". The tests now poll until a deadline.
+- **The same `| tail` mistake happened twice in A6;** Szino asked for a rule, now in `CLAUDE.md`: no piped check
+  output without `pipefail`, and a commit only after an explicit "all green".
+- **`bedrock-3` was a trade, not a clear win on dev:** `high` recall rose from 0.39 to 0.65, but `high` precision fell
+  from 0.81 to 0.55 and urgency accuracy by 1.3 points. Claude reported it that way; Szino decided to run `test`.
+- **Nova's JSON Schema subset is not fully documented:** its guide names only the top-level keywords. The schema was
+  cut down to the plain keywords so it cannot be refused; whether Nova keeps the bounds now stated only in the prompt
+  is shown by the paid runs (`parse_batch` fails an item that breaks one).
+- **Nova Lite's price is not from an official page:** both AWS pricing pages render the Nova tables with JavaScript.
+  The setting uses the higher of the third-party figures found ($0.078 / $0.312); Cost Explorer has the real number.
+- **The first paid run could not say why its one item failed:** the reasons were plain words (`invalid: <fields>`), and
+  the eval report had only the error count. Claude had not thought of the eval as the place where a failure must be
+  explained. Szino asked for error kinds; they are now in the log, the worker line and the report. The failed item is
+  known (the only injection item of the sample), its kind is not.
+- **Szino's pasted message held only the key numbers, not the full report;** the notes say so instead of filling in the
+  rest.
+- **The prompt change (`bedrock-3`) was written from Szino's targets and the meaning of the labels,** not from the
+  missed dev items or the generator's rules; Claude did read one injection text earlier for the error analysis. The
+  estimate test had to learn that the prompt grows: it now adds the prompt's growth since the measured run.
+- **Read Szino's dev 500 log from `/tmp/dev500.log`** (eval output, no credentials); one botocore line in it names
+  the credential source (a file path, no secret), noted for the platform phase.
+- The compose run used `.env.example` under a separate project name (`fi-a6check`), taken down with its volume
+  afterwards; it rebuilt the local image tags from this branch.

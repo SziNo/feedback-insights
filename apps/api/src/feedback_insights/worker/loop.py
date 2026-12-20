@@ -23,7 +23,7 @@ from feedback_insights.metrics import QUEUE_ERRORS, WORKER_LOOP_ERRORS
 from feedback_insights.queue.base import Queue, QueueError
 from feedback_insights.worker.dispatch import dispatch
 from feedback_insights.worker.drain import drain
-from feedback_insights.worker.process import process_batch
+from feedback_insights.worker.process import ProviderUnavailableError, process_batch
 
 logger = logging.getLogger("worker")
 
@@ -31,6 +31,11 @@ RECEIVE_WAIT_SECONDS = 5
 DRAIN_INTERVAL_SECONDS = 30
 # After a failed round the loop waits 1, 2, 4 ... seconds, at most this long.
 MAX_BACKOFF_SECONDS = 30
+# After this many provider refusals in a row (and no success between them),
+# /readyz reports the worker not ready. One refusal may be a passing hiccup;
+# three in a row, over at least half a minute of backoff, is a configuration
+# problem someone has to see.
+PROVIDER_FAILURES_NOT_READY = 3
 
 
 class Worker:
@@ -64,6 +69,11 @@ class Worker:
         self.last_beat = monotonic()
         self._next_drain = 0.0
         self._next_dispatch = 0.0
+        # Provider refusals in a row; /readyz reads it.
+        self.provider_failures = 0
+
+    def provider_ready(self) -> bool:
+        return self.provider_failures < PROVIDER_FAILURES_NOT_READY
 
     def run_once(self, stop: threading.Event) -> None:
         """One round. Raises on a database or queue error; run() handles that."""
@@ -93,17 +103,23 @@ class Worker:
                 logger.info("handed back unstarted messages", extra={"count": len(messages)})
             return
         if messages:
-            process_batch(
-                self.engine,
-                self.queue,
-                self.provider,
-                messages,
-                received_at=received_at,
-                clock=self.clock,
-                visibility_seconds=self.visibility_seconds,
-                batch_size=self.batch_size,
-                mask=self.mask,
-            )
+            try:
+                outcome = process_batch(
+                    self.engine,
+                    self.queue,
+                    self.provider,
+                    messages,
+                    received_at=received_at,
+                    clock=self.clock,
+                    visibility_seconds=self.visibility_seconds,
+                    batch_size=self.batch_size,
+                    mask=self.mask,
+                )
+            except ProviderUnavailableError:
+                self.provider_failures += 1
+                raise
+            if outcome.provider_called:
+                self.provider_failures = 0
 
     def run(self, stop: threading.Event) -> None:
         backoff = 0
@@ -120,6 +136,11 @@ class Worker:
                 if isinstance(exc, QueueError):
                     QUEUE_ERRORS.labels(exc.operation).inc()
                     logger.warning("queue error", extra={"error": str(exc)})
+                elif isinstance(exc, ProviderUnavailableError):
+                    logger.error(
+                        "provider unavailable",
+                        extra={"error": str(exc), "inARow": self.provider_failures},
+                    )
                 else:
                     logger.exception("round failed")
                 backoff = min(max(1, backoff * 2), MAX_BACKOFF_SECONDS)

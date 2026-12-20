@@ -5,7 +5,15 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from feedback_insights.ai.schema import ItemIn, ItemTags, Tags, parse_batch
+from feedback_insights.ai.schema import (
+    ERROR_KINDS,
+    ItemIn,
+    ItemTags,
+    Tags,
+    count_error_kinds,
+    error_kinds,
+    parse_batch,
+)
 from feedback_insights.vocabulary import Channel, Sentiment, TopicCode, Urgency
 
 
@@ -85,9 +93,9 @@ def test_parse_batch_checks_every_item_alone() -> None:
     result = parse_batch(items("a", "b", "c", "d"), answer)
 
     assert set(result.tags) == {"a"}
-    assert result.errors["b"] == "invalid: sentiment"
-    assert result.errors["c"] == "answered twice"
-    assert result.errors["d"] == "missing from the answer"
+    assert result.errors["b"] == "invalid_enum: sentiment"
+    assert result.errors["c"] == "duplicate_item"
+    assert result.errors["d"] == "missing_item"
     assert "zzz" not in result.errors
 
 
@@ -95,3 +103,48 @@ def test_parse_batch_error_never_quotes_the_answer() -> None:
     secret = "maria.91@example.com"
     result = parse_batch(items("a"), [{"id": "a", **tags(summary=secret * 20)}])
     assert secret not in result.errors["a"]
+
+
+@pytest.mark.parametrize(
+    ("entry", "reason"),
+    [
+        (tags(sentiment="furious"), "invalid_enum: sentiment"),
+        (tags(topics=[{"code": "shipping", "confidence": 0.5}]), "invalid_enum: topics.0.code"),
+        (tags(sentiment_score=3), "out_of_range: sentiment_score"),
+        (tags(summary=""), "bad_length: summary"),
+        (tags(topics=[{"code": t, "confidence": 0.5} for t in FOUR_TOPICS]), "bad_length: topics"),
+        (tags(summary=7), "wrong_type: summary"),
+        (tags(priority="high"), "extra_field: priority"),
+        ({k: v for k, v in tags().items() if k != "urgency"}, "missing_field: urgency"),
+        (
+            tags(sentiment="furious", note="x"),
+            "extra_field: note; invalid_enum: sentiment",
+        ),
+    ],
+)
+def test_an_invalid_entry_names_its_error_kinds(entry: dict[str, Any], reason: str) -> None:
+    result = parse_batch(items("a"), [{"id": "a", **entry}])
+    assert result.errors["a"] == reason
+    assert set(error_kinds(reason)) <= set(ERROR_KINDS)
+
+
+def test_an_extra_field_name_that_is_not_a_plain_name_is_not_logged() -> None:
+    # The model chooses an extra field's name; it might quote the customer.
+    name = "Call me on +36 30 123 4567"
+    result = parse_batch(items("a"), [{"id": "a", **tags(**{name: 1})}])
+    assert result.errors["a"] == "extra_field: ?"
+
+
+def test_error_kinds_are_counted_once_per_item() -> None:
+    errors = {
+        "a": "missing_item",
+        "b": "invalid_enum: sentiment; extra_field: note",
+        "c": "invalid_enum: urgency",
+        "d": "batch_failed: bedrock: ThrottlingException after 4 attempts",
+    }
+    assert count_error_kinds(errors) == {
+        "batch_failed": 1,
+        "extra_field": 1,
+        "invalid_enum": 2,
+        "missing_item": 1,
+    }

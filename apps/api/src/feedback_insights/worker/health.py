@@ -6,7 +6,9 @@ not need a web framework, and the loop keeps the main thread.
 - /healthz: the loop started a round recently. A loop stuck for good (a hung call)
   gets the pod restarted; a database outage does not, because the loop keeps
   going round (with backoff) while the database is down.
-- /readyz: the database answers.
+- /readyz: the database answers, and the provider has not refused several
+  batches in a row (a wrong model id or a missing permission). Not ready does not
+  restart the pod, which would not help; it makes the problem visible.
 - /metrics: Prometheus, from the same registry as the api's.
 """
 
@@ -31,8 +33,10 @@ class HealthServer:
         engine: Engine,
         beat_age: Callable[[], float],
         max_beat_age: float,
+        provider_ready: Callable[[], bool] = lambda: True,
     ) -> None:
         self.engine = engine
+        self.provider_ready = provider_ready
         self.beat_age = beat_age
         self.max_beat_age = max_beat_age
         self._server = ThreadingHTTPServer(("0.0.0.0", port), self._handler())  # noqa: S104  # in a container: the kubelet must reach it
@@ -61,6 +65,8 @@ class HealthServer:
             except SQLAlchemyError as exc:
                 logger.warning("database not ready", extra={"error": type(exc).__name__})
                 return 503, "application/json", b'{"status":"unavailable"}'
+            if not self.provider_ready():
+                return 503, "application/json", b'{"status":"provider unavailable"}'
             return 200, "application/json", b'{"status":"ok"}'
         if path == "/metrics":
             return 200, CONTENT_TYPE_LATEST, generate_latest()

@@ -69,6 +69,22 @@ PROVIDER_CALL_DURATION = Histogram(
     buckets=(0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0),
 )
 
+# Tokens the provider calls used, by model and direction (input, output): the
+# cost of tagging, since Bedrock bills per token.
+PROVIDER_TOKENS = Counter(
+    "provider_tokens_total",
+    "Tokens used by provider calls, by model and direction.",
+    ["model", "direction"],
+)
+
+# Retried Bedrock attempts, by reason (ThrottlingException, network, ...). A
+# steady rise of throttling means the account's quota is too small for the load.
+PROVIDER_RETRIES = Counter(
+    "provider_retries_total",
+    "Retried provider attempts within one call, by model and reason.",
+    ["model", "reason"],
+)
+
 # Failed queue calls, by operation (send, receive, delete, ...). A steady rise
 # means SQS is unreachable or a permission is missing.
 QUEUE_ERRORS = Counter(

@@ -63,14 +63,15 @@ class Recorder:
     model_id = "recorder"
     prompt_version = "r-1"
 
-    def __init__(self, fail_batch: int | None = None) -> None:
+    def __init__(self, fail_batch: int | None = None, *, retryable: bool = True) -> None:
         self.batches: list[list[ItemIn]] = []
         self.fail_batch = fail_batch
+        self.retryable = retryable
 
     def tag(self, items: Sequence[ItemIn]) -> BatchResult:
         self.batches.append(list(items))
         if len(self.batches) - 1 == self.fail_batch:
-            raise ProviderError("throttled")
+            raise ProviderError("throttled", retryable=self.retryable)
         return FakeProvider().tag(items)
 
 
@@ -94,7 +95,7 @@ def test_tag_items_batches_and_a_failed_batch_fails_only_its_items() -> None:
 
     assert [len(b) for b in recorder.batches] == [10, 10, 5]
     assert set(result.errors) == {str(n) for n in range(10, 20)}
-    assert result.errors["10"] == "batch failed: throttled"
+    assert result.errors["10"] == "batch_failed: throttled"
     assert len(result.tags) == 15
 
 
@@ -104,3 +105,27 @@ def test_masking_off_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     caplog.clear()
     log_masking(AiSettings())
     assert caplog.text == ""
+
+
+def test_tag_items_adds_up_the_usage() -> None:
+    result = tag_items(
+        Recorder(), [item("Fine.", str(n)) for n in range(25)], batch_size=10, mask=True
+    )
+    assert result.usage.calls == 3
+    assert result.unavailable is None
+
+
+def test_a_non_retryable_error_stops_the_remaining_batches() -> None:
+    # Access denied on the first batch: the others would be refused the same
+    # way, so they are not even sent.
+    recorder = Recorder(fail_batch=0, retryable=False)
+    items = [item("Too expensive.", str(n)) for n in range(25)]
+
+    result = tag_items(recorder, items, batch_size=10, mask=True)
+
+    assert len(recorder.batches) == 1
+    assert result.tags == {}
+    assert len(result.errors) == 25
+    assert result.errors["0"] == "batch_failed: throttled"
+    assert result.errors["24"] == "not_tried: throttled"
+    assert result.unavailable == "throttled"
