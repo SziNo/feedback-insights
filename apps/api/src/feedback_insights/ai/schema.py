@@ -81,6 +81,21 @@ class ItemTags(Tags):
 
 
 @dataclass
+class Usage:
+    """What the provider calls consumed: the eval's cost, the worker's metrics.
+    The fake provider reports calls only; its tokens are zero."""
+
+    calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    def add(self, other: Usage) -> None:
+        self.calls += other.calls
+        self.input_tokens += other.input_tokens
+        self.output_tokens += other.output_tokens
+
+
+@dataclass
 class BatchResult:
     """The outcome of one batch, item by item: one bad item fails alone, and the
     worker retries only that one."""
@@ -88,10 +103,17 @@ class BatchResult:
     tags: dict[str, Tags] = field(default_factory=dict)
     # Key -> a short reason, for the log and the item's last error.
     errors: dict[str, str] = field(default_factory=dict)
+    usage: Usage = field(default_factory=Usage)
+    # Set when a provider error that no retry can fix stopped the run (a wrong
+    # model id, a missing permission): the worker then backs off instead of
+    # burning one delivery of every message in the queue.
+    unavailable: str | None = None
 
     def merge(self, other: BatchResult) -> None:
         self.tags.update(other.tags)
         self.errors.update(other.errors)
+        self.usage.add(other.usage)
+        self.unavailable = self.unavailable or other.unavailable
 
 
 def parse_batch(items: Sequence[ItemIn], answer: Sequence[Mapping[str, object]]) -> BatchResult:

@@ -20,7 +20,9 @@ from pydantic import ValidationError
 
 from feedback_insights import admin_cli, migrate
 from feedback_insights.ai import eval as ai_eval
+from feedback_insights.ai.masking import mask_pii
 from feedback_insights.ai.provider import log_masking, make_provider
+from feedback_insights.ai.schema import Usage
 from feedback_insights.app import create_app
 from feedback_insights.db import create_db_engine, utc_now
 from feedback_insights.generator import generate as gen
@@ -134,6 +136,7 @@ def run_worker() -> None:
         engine,
         beat_age=lambda: worker.monotonic() - worker.last_beat,
         max_beat_age=settings.sqs_visibility_seconds + 60,
+        provider_ready=worker.provider_ready,
     )
     stop = threading.Event()
 
@@ -260,20 +263,76 @@ def run_import_csv(path: Path, dry_run: bool) -> None:
     )
 
 
-def run_eval(data_dir: Path, sample: int | None, seed: int) -> None:
+# The most items one paid eval run may tag. A full run of the 4,000-item
+# sample is never needed to compare prompts, and a typo must not cost much.
+MAX_PAID_EVAL_ITEMS = 1000
+
+
+def _cost_usd(usage: Usage, settings: AiSettings) -> float:
+    return round(
+        usage.input_tokens / 1e6 * settings.bedrock_price_input_per_mtok
+        + usage.output_tokens / 1e6 * settings.bedrock_price_output_per_mtok,
+        4,
+    )
+
+
+def run_eval(
+    data_dir: Path, sample: int | None, seed: int, which: str | None, confirmed: bool
+) -> None:
     """Tag the sample files with the configured provider and compare the tags
-    with the ground truth. Needs no database; with Bedrock (A6) it costs money,
-    so --sample keeps the run small."""
+    with the ground truth. Needs no database.
+
+    With a paid provider it is guarded: --sample is required and capped, and
+    without --yes it only prints the estimated cost and calls nothing."""
     settings = load_settings(AiSettings)
     configure_logging(settings.log_level)
     log = logging.getLogger("eval")
     log_masking(settings)
+    paid = settings.ai_provider != "fake"
+    if paid and (sample is None or sample > MAX_PAID_EVAL_ITEMS):
+        log.error(
+            "eval refused",
+            extra={
+                "reason": f"a paid provider needs --sample N with N <= {MAX_PAID_EVAL_ITEMS}",
+                "provider": settings.ai_provider,
+            },
+        )
+        raise SystemExit(2)
     try:
         items, truth = ai_eval.load_sample(data_dir)
     except ai_eval.EvalDataError as exc:
         log.error("eval refused", extra={"reason": str(exc)})
         raise SystemExit(1) from None
+    if which is not None:
+        items = ai_eval.split(items, which)
     chosen = ai_eval.choose(items, sample, seed)
+    run = {"split": which, "sample": sample, "seed": seed}
+
+    if settings.ai_provider == "bedrock":
+        from feedback_insights.ai.bedrock import estimate_usage
+
+        masked = [i.model_copy(update={"text": mask_pii(i.text)}) for i in chosen]
+        usage = estimate_usage(
+            masked if settings.mask_pii else chosen,
+            settings.ai_batch_size,
+            settings.bedrock_model_id,
+        )
+        estimate = {
+            "items": len(chosen),
+            "calls": usage.calls,
+            "inputTokens": usage.input_tokens,
+            "outputTokens": usage.output_tokens,
+            "costUsd": _cost_usd(usage, settings),
+            "modelId": settings.bedrock_model_id,
+        }
+        if not confirmed:
+            # Only the estimate, and nothing is called: the paid run needs a
+            # second, deliberate command.
+            log.info("estimate only; run again with --yes to call the provider")
+            print(json.dumps({**run, "estimate": estimate, "confirmed": False}))
+            return
+        log.info("calling the provider", extra={"estimate": estimate})
+
     report = ai_eval.run_eval(
         make_provider(settings),
         chosen,
@@ -281,8 +340,16 @@ def run_eval(data_dir: Path, sample: int | None, seed: int) -> None:
         batch_size=settings.ai_batch_size,
         mask=settings.mask_pii,
     )
+    if settings.ai_provider == "bedrock":
+        report["costUsd"] = _cost_usd(
+            Usage(
+                input_tokens=report["usage"]["inputTokens"],
+                output_tokens=report["usage"]["outputTokens"],
+            ),
+            settings,
+        )
     # The report on stdout as one JSON object, like import-csv's.
-    print(json.dumps({"sample": sample, "seed": seed, **report}))
+    print(json.dumps({**run, **report}))
 
 
 def run_generate(seed: int, end_date: date, count: int, out_dir: Path) -> None:
@@ -328,6 +395,17 @@ def main(argv: list[str] | None = None) -> None:
         "--sample", type=_positive_int, default=None, help="tag only this many random items"
     )
     evaluate.add_argument("--seed", type=int, default=1, help="the seed of the sample")
+    evaluate.add_argument(
+        "--split",
+        choices=ai_eval.SPLITS,
+        default=None,
+        help="draw the sample from one fixed half: dev for tuning, test for the final numbers",
+    )
+    evaluate.add_argument(
+        "--yes",
+        action="store_true",
+        help="with a paid provider: really call it (without it only the estimate is printed)",
+    )
     generate = commands.add_parser("generate", help="write the sample CSV files")
     generate.add_argument("--seed", type=int, default=gen.DEFAULT_SEED)
     generate.add_argument(
@@ -353,7 +431,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "import-csv":
         run_import_csv(args.file, args.dry_run)
     elif args.command == "eval":
-        run_eval(args.data_dir, args.sample, args.seed)
+        run_eval(args.data_dir, args.sample, args.seed, args.split, args.yes)
     elif args.command == "generate":
         run_generate(args.seed, args.end_date, args.count, args.out_dir)
 

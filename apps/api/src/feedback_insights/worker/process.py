@@ -29,7 +29,12 @@ from sqlalchemy import Connection, Engine, RowMapping, bindparam, text
 from feedback_insights.ai.provider import Provider, tag_items
 from feedback_insights.ai.schema import BatchResult, ItemIn, Tags
 from feedback_insights.db import begin_read_committed
-from feedback_insights.metrics import PROVIDER_CALL_DURATION, WORKER_BATCH_DURATION, WORKER_ITEMS
+from feedback_insights.metrics import (
+    PROVIDER_CALL_DURATION,
+    PROVIDER_TOKENS,
+    WORKER_BATCH_DURATION,
+    WORKER_ITEMS,
+)
 from feedback_insights.queue.base import Message, Queue
 from feedback_insights.worker import message as message_body
 
@@ -70,6 +75,13 @@ _INSERT_TOPIC = text(
 _TOPIC_IDS = text("SELECT code, id FROM topic")
 
 
+class ProviderUnavailableError(Exception):
+    """The provider refused in a way no retry fixes (access denied, an unknown
+    model). Raised after the batch's items went back to `queued`, so the loop
+    backs off instead of receiving message after message only to fail each one,
+    which would move the whole queue to the dead-letter queue within minutes."""
+
+
 @dataclass
 class BatchOutcome:
     done: int = 0
@@ -80,6 +92,8 @@ class BatchOutcome:
     invalid: int = 0
     # Messages to delete: done, skipped and invalid ones.
     finished: list[Message] = field(default_factory=list)
+    # Whether the provider was called at all (something was claimed).
+    provider_called: bool = False
 
 
 class TimedProvider:
@@ -99,11 +113,14 @@ class TimedProvider:
     def tag(self, items: Sequence[ItemIn]) -> BatchResult:
         start = time.perf_counter()
         try:
-            return self._provider.tag(items)
+            result = self._provider.tag(items)
         finally:
             PROVIDER_CALL_DURATION.labels(self._provider.model_id).observe(
                 time.perf_counter() - start
             )
+        PROVIDER_TOKENS.labels(self._provider.model_id, "input").inc(result.usage.input_tokens)
+        PROVIDER_TOKENS.labels(self._provider.model_id, "output").inc(result.usage.output_tokens)
+        return result
 
 
 def _claimable(row: RowMapping, dead_before: datetime) -> bool:
@@ -233,7 +250,9 @@ def process_batch(
     claimed_at = received_at
     claimed = _claim(engine, by_id, claimed_at, visibility_seconds, outcome) if by_id else []
 
+    unavailable: str | None = None
     if claimed:
+        outcome.provider_called = True
         result = tag_items(TimedProvider(provider), claimed, batch_size=batch_size, mask=mask)
         now = clock()
         with begin_read_committed(engine) as conn:
@@ -258,6 +277,7 @@ def process_batch(
                     _WRITE_RETRY, {"id": item_id, "claimed": claimed_at, "now": now, "error": error}
                 )
                 outcome.retry += 1
+        unavailable = result.unavailable
 
     if outcome.finished:
         queue.delete(outcome.finished)
@@ -278,4 +298,6 @@ def process_batch(
             "durationMs": round(duration * 1000),
         },
     )
+    if unavailable is not None:
+        raise ProviderUnavailableError(unavailable)
     return outcome

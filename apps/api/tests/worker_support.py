@@ -108,6 +108,7 @@ class CountingProvider:
         *,
         fail_ids: set[str] | None = None,
         raise_error: bool = False,
+        retryable: bool = True,
         during: Callable[[], None] | None = None,
     ) -> None:
         self._fake = FakeProvider()
@@ -116,6 +117,7 @@ class CountingProvider:
         self.tagged: list[str] = []
         self.fail_ids = fail_ids or set()
         self.raise_error = raise_error
+        self.retryable = retryable
         self.during = during
 
     def tag(self, items: Sequence[ItemIn]) -> BatchResult:
@@ -123,7 +125,10 @@ class CountingProvider:
         if self.during is not None:
             self.during()
         if self.raise_error:
-            raise ProviderError("throttled")
+            raise ProviderError(
+                "throttled" if self.retryable else "bedrock: AccessDeniedException",
+                retryable=self.retryable,
+            )
         result = self._fake.tag([i for i in items if i.id not in self.fail_ids])
         result.errors.update({i.id: "invalid: sentiment" for i in items if i.id in self.fail_ids})
         return result

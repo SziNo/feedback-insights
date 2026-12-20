@@ -101,7 +101,7 @@ docker run -d --name "$PREFIX-worker" --network "$NET" \
   -e DB_HOST="$PREFIX-db" -e DB_NAME=smoke -e DB_USER=smoke -e DB_PASSWORD=smoke-only \
   -e SQS_QUEUE_URL=http://elasticmq:9324/000000000000/feedback \
   -e SQS_DLQ_URL=http://elasticmq:9324/000000000000/feedback-dlq \
-  -e AWS_REGION=eu-central-1 -e AWS_ENDPOINT_URL_SQS="http://$PREFIX-mq:9324" \
+  -e AWS_REGION=eu-west-1 -e AWS_ENDPOINT_URL_SQS="http://$PREFIX-mq:9324" \
   -e AWS_ACCESS_KEY_ID=local -e AWS_SECRET_ACCESS_KEY=local \
   "$IMAGE" worker >/dev/null
 

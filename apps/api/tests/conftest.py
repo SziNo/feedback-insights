@@ -71,7 +71,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
 WORKER_ENV = {
     "SQS_QUEUE_URL": "http://127.0.0.1:9324/000000000000/feedback",
     "SQS_DLQ_URL": "http://127.0.0.1:9324/000000000000/feedback-dlq",
-    "AWS_REGION": "eu-central-1",
+    "AWS_REGION": "eu-west-1",
 }
 
 
@@ -133,7 +133,7 @@ def sqs_endpoint(monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setenv("AWS_ENDPOINT_URL_SQS", endpoint)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "local")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "local")
-    monkeypatch.setenv("AWS_REGION", "eu-central-1")
+    monkeypatch.setenv("AWS_REGION", "eu-west-1")
     return endpoint
 
 

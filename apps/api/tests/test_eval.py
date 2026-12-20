@@ -7,7 +7,7 @@ import pytest
 
 from feedback_insights import cli
 from feedback_insights.ai import eval as ai_eval
-from feedback_insights.ai.schema import BatchResult, Tags, TopicTag
+from feedback_insights.ai.schema import BatchResult, ItemIn, Tags, TopicTag, Usage
 from feedback_insights.vocabulary import Channel, Sentiment, TopicCode, Urgency
 
 SAMPLE = Path(__file__).parent.parent / "sample-data"
@@ -129,3 +129,103 @@ def test_eval_command_refuses_a_zero_sample() -> None:
     with pytest.raises(SystemExit) as excinfo:
         cli.main(["eval", "--sample", "0"])
     assert excinfo.value.code == 2
+
+
+# --- the split, and the guards of a paid run ----------------------------------------
+
+
+def test_the_split_halves_are_disjoint_stable_and_complete() -> None:
+    items, _ = ai_eval.load_sample(SAMPLE)
+    dev, test = ai_eval.split(items, "dev"), ai_eval.split(items, "test")
+
+    assert len(dev) == len(test) == 2000
+    assert not {i.id for i in dev} & {i.id for i in test}
+    assert {i.id for i in dev} | {i.id for i in test} == {i.id for i in items}
+    # The halves depend on the ids only, not on the file's order.
+    assert ai_eval.split(list(reversed(items)), "dev") == list(reversed(dev))
+    # Each kind lands in both halves (the injection rows matter most).
+    kinds = {t.kind for t in ai_eval.load_sample(SAMPLE)[1].values()}
+    _, truth = ai_eval.load_sample(SAMPLE)
+    for half in (dev, test):
+        assert {truth[i.id].kind for i in half} == kinds
+
+
+def test_samples_from_the_two_halves_never_overlap() -> None:
+    items, _ = ai_eval.load_sample(SAMPLE)
+    dev = ai_eval.choose(ai_eval.split(items, "dev"), 500, seed=1)
+    test = ai_eval.choose(ai_eval.split(items, "test"), 500, seed=2)
+    assert not {i.id for i in dev} & {i.id for i in test}
+
+
+def bedrock_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_PROVIDER", "bedrock")
+    monkeypatch.setenv("AWS_REGION", "eu-west-1")
+
+
+def no_provider(_settings: object) -> object:
+    raise AssertionError("the provider must not be built")
+
+
+@pytest.mark.parametrize("sample", [None, "1001"])
+def test_a_paid_eval_needs_a_capped_sample(
+    monkeypatch: pytest.MonkeyPatch, sample: str | None
+) -> None:
+    bedrock_env(monkeypatch)
+    monkeypatch.setattr(cli, "make_provider", no_provider)
+    argv = ["eval", "--data-dir", str(SAMPLE), "--yes"]
+    if sample is not None:
+        argv += ["--sample", sample]
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(argv)
+    assert excinfo.value.code == 2
+
+
+def test_without_yes_a_paid_eval_only_estimates(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bedrock_env(monkeypatch)
+    monkeypatch.setattr(cli, "make_provider", no_provider)
+
+    cli.main(["eval", "--data-dir", str(SAMPLE), "--split", "dev", "--sample", "50"])
+
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out["confirmed"] is False
+    assert (out["split"], out["sample"], out["seed"]) == ("dev", 50, 1)
+    estimate = out["estimate"]
+    assert (estimate["items"], estimate["calls"]) == (50, 5)
+    assert estimate["modelId"] == "eu.amazon.nova-lite-v1:0"
+    # Five calls of about 900 fixed tokens plus the items; 4,500 output tokens.
+    assert 5000 < estimate["inputTokens"] < 12000
+    assert estimate["outputTokens"] == 4500
+    # Nova Lite: well under a cent for 50 items.
+    assert 0.0005 < estimate["costUsd"] < 0.01
+
+
+class PaidStub:
+    """Stands in for Bedrock in a confirmed run: the fake tags, made-up tokens."""
+
+    model_id = "eu.example-model-v1:0"
+    prompt_version = "bedrock-2"
+
+    def tag(self, items: list[ItemIn]) -> BatchResult:
+        from feedback_insights.ai.fake import FakeProvider
+
+        result = FakeProvider().tag(items)
+        result.usage = Usage(calls=1, input_tokens=100_000, output_tokens=20_000)
+        return result
+
+
+def test_a_confirmed_paid_eval_reports_tokens_and_cost(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bedrock_env(monkeypatch)
+    monkeypatch.setattr(cli, "make_provider", lambda _s: PaidStub())
+
+    cli.main(["eval", "--data-dir", str(SAMPLE), "--split", "test", "--sample", "20", "--yes"])
+
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert report["split"] == "test"
+    assert report["items"] == 20
+    assert report["usage"] == {"calls": 2, "inputTokens": 200_000, "outputTokens": 40_000}
+    # 0.2 M x $0.078 + 0.04 M x $0.312
+    assert report["costUsd"] == round(0.2 * 0.078 + 0.04 * 0.312, 4)

@@ -39,7 +39,7 @@ class Queues:
 def queues(sqs_endpoint: str) -> Iterator[Queues]:
     """A fresh main queue and dead-letter queue per test, with a redrive policy
     of MAX_RECEIVES deliveries, as Terraform will create them."""
-    client = make_sqs_client("eu-central-1")
+    client = make_sqs_client("eu-west-1")
     name = f"test-{uuid.uuid4().hex[:12]}"
     dlq_url = client.create_queue(QueueName=f"{name}-dlq")["QueueUrl"]
     dlq_arn = client.get_queue_attributes(QueueUrl=dlq_url, AttributeNames=["QueueArn"])[
@@ -109,7 +109,7 @@ def test_after_the_last_delivery_the_message_moves_to_the_dead_letter_queue(
 
 
 def test_the_redrive_policy_is_read(queues: Queues) -> None:
-    client = make_sqs_client("eu-central-1")
+    client = make_sqs_client("eu-west-1")
     assert max_receive_count(client, queues.main_url) == MAX_RECEIVES
     assert max_receive_count(client, queues.dlq_url) is None
 
@@ -120,7 +120,7 @@ def test_an_unreachable_queue_fails_fast(
     # Nothing listens on port 1. The short timeouts and two attempts bound the
     # wait, so a dispatcher never holds its row locks for long.
     monkeypatch.setenv("AWS_ENDPOINT_URL_SQS", "http://127.0.0.1:1")
-    queue = SqsQueue(make_sqs_client("eu-central-1"), "http://127.0.0.1:1/000000000000/x")
+    queue = SqsQueue(make_sqs_client("eu-west-1"), "http://127.0.0.1:1/000000000000/x")
     start = time.monotonic()
     with pytest.raises(QueueError) as excinfo:
         queue.send_batch({"1": message.encode(1)})

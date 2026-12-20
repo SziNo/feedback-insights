@@ -109,15 +109,56 @@ def test_ai_settings_have_safe_defaults(make_settings: Callable[..., Settings]) 
 
 @pytest.mark.parametrize(
     ("name", "value"),
-    [("AI_PROVIDER", "bedrock"), ("AI_BATCH_SIZE", "0"), ("AI_BATCH_SIZE", "21")],
+    [
+        ("AI_PROVIDER", "openai"),
+        ("AI_BATCH_SIZE", "0"),
+        ("AI_BATCH_SIZE", "21"),
+        ("BEDROCK_READ_TIMEOUT_SECONDS", "1"),
+        ("BEDROCK_PRICE_INPUT_PER_MTOK", "-1"),
+    ],
 )
 def test_ai_settings_are_checked(
     make_settings: Callable[..., Settings], name: str, value: str
 ) -> None:
-    # "bedrock" is refused until the provider exists (A6), not accepted and
-    # silently replaced by the fake one.
+    # An unknown provider is refused, not silently replaced by the fake one.
     with pytest.raises(ValidationError):
         make_settings(**{name: value})
+
+
+def test_bedrock_needs_a_region(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_PROVIDER", "bedrock")
+    with pytest.raises(ValidationError, match="AWS_REGION is required"):
+        AiSettings()
+    monkeypatch.setenv("AWS_REGION", "eu-west-1")
+    settings = AiSettings()
+    assert settings.bedrock_model_id == "eu.amazon.nova-lite-v1:0"
+    assert (settings.bedrock_read_timeout_seconds, settings.bedrock_call_budget_seconds) == (30, 90)
+
+
+def test_the_call_budget_must_hold_one_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    # read 30 + connect 5 = 35 > 30: not even one attempt would fit.
+    monkeypatch.setenv("BEDROCK_CALL_BUDGET_SECONDS", "30")
+    with pytest.raises(ValidationError, match="BEDROCK_CALL_BUDGET_SECONDS must be at least"):
+        AiSettings()
+
+
+def test_the_bedrock_call_must_fit_into_the_visibility_timeout(
+    make_worker_settings: Callable[..., WorkerSettings],
+) -> None:
+    # The defaults fit exactly: 90 + 30 = 120.
+    assert make_worker_settings(AI_PROVIDER="bedrock").sqs_visibility_seconds == 120
+    with pytest.raises(ValidationError, match="SQS_VISIBILITY_SECONDS must be at least"):
+        make_worker_settings(AI_PROVIDER="bedrock", SQS_VISIBILITY_SECONDS="119")
+    # Longer calls need a longer visibility timeout, and the stale threshold
+    # must still be above visibility x receives (300 x 5 = 25 min < 30 min).
+    settings = make_worker_settings(
+        AI_PROVIDER="bedrock", BEDROCK_CALL_BUDGET_SECONDS="270", SQS_VISIBILITY_SECONDS="300"
+    )
+    assert settings.bedrock_call_budget_seconds == 270
+    # The fake provider answers at once: no such rule. (The environment of
+    # this test still holds the variables set above.)
+    fake = make_worker_settings(AI_PROVIDER="fake", SQS_VISIBILITY_SECONDS="60")
+    assert fake.sqs_visibility_seconds == 60
 
 
 def test_ai_settings_alone_need_no_database(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -18,7 +18,14 @@ logger = logging.getLogger("ai")
 
 class ProviderError(Exception):
     """A whole batch failed (the service is down, throttling did not end). The
-    caller retries the batch later; a single bad item is a BatchResult error."""
+    caller retries the batch later; a single bad item is a BatchResult error.
+
+    `retryable=False` means no retry can help until someone changes the
+    configuration (access denied, an unknown model id)."""
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class Provider(Protocol):
@@ -36,13 +43,24 @@ class Provider(Protocol):
 
 
 def make_provider(settings: AiSettings) -> Provider:
-    # Imported here: the Bedrock provider (A6) will pull in boto3, which the fake
-    # provider and the tests that use it do not need.
-    from feedback_insights.ai.fake import FakeProvider
-
+    # Imported here: the fake provider and the tests that use it need no boto3
+    # client, and the bedrock module builds one.
     match settings.ai_provider:
         case "fake":
+            from feedback_insights.ai.fake import FakeProvider
+
             return FakeProvider()
+        case "bedrock":
+            from feedback_insights.ai.bedrock import BedrockProvider, make_bedrock_client
+
+            if settings.aws_region is None:  # the settings validator prevents this
+                raise ValueError("AWS_REGION is required for bedrock")
+            return BedrockProvider(
+                make_bedrock_client(settings.aws_region, settings.bedrock_read_timeout_seconds),
+                model_id=settings.bedrock_model_id,
+                budget_seconds=settings.bedrock_call_budget_seconds,
+                read_timeout_seconds=settings.bedrock_read_timeout_seconds,
+            )
 
 
 def log_masking(settings: AiSettings) -> None:
@@ -60,14 +78,23 @@ def tag_items(
     provider: Provider, items: Sequence[ItemIn], *, batch_size: int, mask: bool
 ) -> BatchResult:
     """Mask, split into batches, tag. A batch that raises ProviderError turns
-    into an error for each of its items; the other batches still run."""
+    into an error for each of its items; the other batches still run, unless
+    the error is one no retry can fix: then the rest are not even tried."""
     if mask:
         items = [item.model_copy(update={"text": mask_pii(item.text)}) for item in items]
     result = BatchResult()
     for batch in _chunks(items, batch_size):
+        if result.unavailable is not None:
+            result.errors.update({item.id: f"not tried: {result.unavailable}" for item in batch})
+            continue
         try:
             result.merge(provider.tag(batch))
         except ProviderError as exc:
-            logger.warning("batch failed", extra={"size": len(batch), "error": str(exc)})
+            logger.warning(
+                "batch failed",
+                extra={"size": len(batch), "error": str(exc), "retryable": exc.retryable},
+            )
             result.errors.update({item.id: f"batch failed: {exc}" for item in batch})
+            if not exc.retryable:
+                result.unavailable = str(exc)
     return result

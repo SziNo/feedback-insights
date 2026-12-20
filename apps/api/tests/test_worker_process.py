@@ -13,7 +13,12 @@ from feedback_insights.db import begin_read_committed
 from feedback_insights.queue.base import Message
 from feedback_insights.vocabulary import Channel
 from feedback_insights.worker.dispatch import dispatch
-from feedback_insights.worker.process import BatchOutcome, _write_tags, process_batch
+from feedback_insights.worker.process import (
+    BatchOutcome,
+    ProviderUnavailableError,
+    _write_tags,
+    process_batch,
+)
 from tests.memory_queue import RecordingQueue, make_message
 from tests.worker_support import (
     NOW,
@@ -279,6 +284,23 @@ def test_a_failed_provider_call_retries_the_whole_batch(db: Engine) -> None:
     assert queue.deleted == []
     assert statuses(db, ids) == ["queued"] * 3
     assert row(db, ids[0])["last_error"] == "batch failed: throttled"
+
+
+def test_a_refusing_provider_puts_the_items_back_and_stops_the_round(db: Engine) -> None:
+    # Access denied: no retry helps. The items go back to queued with the
+    # reason, their messages stay, and the loop is told to back off.
+    ids = add_items(db, 3, status="queued")
+    queue = RecordingQueue()
+    skipped = add_item(db, status="done")
+    messages = queue.deliver(*ids, skipped)
+
+    with pytest.raises(ProviderUnavailableError, match="AccessDeniedException"):
+        run(db, queue, CountingProvider(raise_error=True, retryable=False), messages)
+
+    assert statuses(db, ids) == ["queued"] * 3
+    assert row(db, ids[0])["last_error"] == "batch failed: bedrock: AccessDeniedException"
+    # The message of the item with nothing to do is still deleted.
+    assert queue.deleted == [messages[3]]
 
 
 def test_a_retry_succeeds_later(db: Engine) -> None:

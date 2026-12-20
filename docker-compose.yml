@@ -125,7 +125,7 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       SQS_QUEUE_URL: http://elasticmq:9324/000000000000/feedback
       SQS_DLQ_URL: http://elasticmq:9324/000000000000/feedback-dlq
-      AWS_REGION: eu-central-1
+      AWS_REGION: eu-west-1
       # botocore's own variable: only the endpoint differs from AWS, not the code.
       AWS_ENDPOINT_URL_SQS: http://elasticmq:9324
       # ElasticMQ ignores the signature, but boto3 signs every request and needs

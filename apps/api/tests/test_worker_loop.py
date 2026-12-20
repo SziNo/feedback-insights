@@ -11,17 +11,23 @@ from sqlalchemy import Engine, create_engine
 
 from feedback_insights.queue.base import Message, QueueError
 from feedback_insights.worker.health import HealthServer
-from feedback_insights.worker.loop import Worker
+from feedback_insights.worker.loop import PROVIDER_FAILURES_NOT_READY, Worker
+from feedback_insights.worker.process import ProviderUnavailableError
 from tests.memory_queue import RecordingQueue
 from tests.worker_support import NOW, Clock, CountingProvider, add_item, add_items, statuses
 
 
-def make_worker(db: Engine, queue: RecordingQueue, dlq: RecordingQueue) -> Worker:
+def make_worker(
+    db: Engine,
+    queue: RecordingQueue,
+    dlq: RecordingQueue,
+    provider: CountingProvider | None = None,
+) -> Worker:
     return Worker(
         db,
         queue,
         dlq,
-        CountingProvider(),
+        provider or CountingProvider(),
         clock=Clock(),
         visibility_seconds=120,
         stale_minutes=30,
@@ -129,6 +135,65 @@ def test_a_database_outage_does_not_stop_the_loop() -> None:
     engine.dispose()
 
 
+@pytest.mark.mysql
+def test_provider_refusals_in_a_row_make_the_worker_not_ready(db: Engine) -> None:
+    queue, dlq = RecordingQueue(), RecordingQueue()
+    provider = CountingProvider(raise_error=True, retryable=False)
+    worker = make_worker(db, queue, dlq, provider)
+    stop = threading.Event()
+    item = add_item(db, status="queued")
+
+    for refusals in range(1, PROVIDER_FAILURES_NOT_READY + 1):
+        assert worker.provider_ready()
+        queue.deliver(item, receive_count=refusals)
+        with pytest.raises(ProviderUnavailableError):
+            worker.run_once(stop)
+        assert worker.provider_failures == refusals
+    assert not worker.provider_ready()
+
+    # Fixed (say, the permission was added): the first good batch resets it.
+    provider.raise_error = False
+    queue.deliver(item, receive_count=PROVIDER_FAILURES_NOT_READY + 1)
+    worker.run_once(stop)
+    assert statuses(db, [item]) == ["done"]
+    assert worker.provider_ready()
+
+
+class StoppingQueue(RecordingQueue):
+    """Sets the stop event at the n-th receive: a guard, so a loop that does not
+    back off ends (and its test fails) instead of spinning forever."""
+
+    def __init__(self, stop: threading.Event, after: int) -> None:
+        super().__init__()
+        self.stop = stop
+        self.after = after
+        self.receives = 0
+
+    def receive(
+        self, max_messages: int, wait_seconds: int, visibility_seconds: int
+    ) -> list[Message]:
+        self.receives += 1
+        if self.receives >= self.after:
+            self.stop.set()
+        return super().receive(max_messages, wait_seconds, visibility_seconds)
+
+
+@pytest.mark.mysql
+def test_a_refusal_backs_the_loop_off(db: Engine) -> None:
+    stop = RecordingEvent(stop_after=1)
+    queue = StoppingQueue(stop, after=5)
+    provider = CountingProvider(raise_error=True, retryable=False)
+    worker = make_worker(db, queue, RecordingQueue(), provider)
+    item = add_item(db, status="queued")
+    queue.deliver(item)
+
+    worker.run(stop)
+
+    assert stop.waits == [1]
+    assert queue.receives == 1
+    assert statuses(db, [item]) == ["queued"]
+
+
 # --- the health server -------------------------------------------------------------
 
 
@@ -147,8 +212,11 @@ def unreachable_engine() -> Iterator[Engine]:
     engine.dispose()
 
 
-def serve(engine: Engine, age: list[float]) -> HealthServer:
-    server = HealthServer(0, engine, beat_age=lambda: age[0], max_beat_age=180)
+def serve(engine: Engine, age: list[float], ready: list[bool] | None = None) -> HealthServer:
+    flag = ready if ready is not None else [True]
+    server = HealthServer(
+        0, engine, beat_age=lambda: age[0], max_beat_age=180, provider_ready=lambda: flag[0]
+    )
     server.start()
     return server
 
@@ -184,5 +252,19 @@ def test_readyz_and_metrics_with_a_database(db: Engine) -> None:
         assert status == 200
         assert "worker_items_total" in body
         assert "provider_call_duration_seconds" in body
+    finally:
+        server.stop()
+
+
+@pytest.mark.mysql
+def test_readyz_reports_a_refusing_provider(db: Engine) -> None:
+    ready = [True]
+    server = serve(db, [0.0], ready)
+    try:
+        assert get(server.port, "/readyz") == (200, '{"status":"ok"}')
+        ready[0] = False
+        assert get(server.port, "/readyz") == (503, '{"status":"provider unavailable"}')
+        # Alive all the same: a restart would not fix a configuration.
+        assert get(server.port, "/healthz")[0] == 200
     finally:
         server.stop()

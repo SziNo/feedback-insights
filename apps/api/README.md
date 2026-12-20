@@ -72,7 +72,7 @@ variable (never its value) and exit code 1.
 | `SESSION_MAX_HOURS`    | no       | `12`                        | a session ends this long after the login in any case                 |
 | `IMPORT_MAX_BYTES`     | no       | `10485760` (10 MiB)         | the largest CSV an import accepts; `413 file_too_large` above it     |
 | `IMPORT_MAX_ROWS`      | no       | `50000`                     | the most data rows in one CSV; `422 too_many_rows` above it          |
-| `AI_PROVIDER`          | no       | `fake`                      | who tags the items; only `fake` until the Bedrock provider (A6)      |
+| `AI_PROVIDER`          | no       | `fake`                      | who tags the items: `fake` (free, local) or `bedrock` (paid)         |
 | `MASK_PII`             | no       | `true`                      | mask e-mails and phone numbers before a text goes to the provider    |
 | `AI_BATCH_SIZE`        | no       | `10`                        | items per provider call (1–20); the worker takes at most 10 at once  |
 | `LOG_LEVEL`            | no       | `INFO`                      | `DEBUG`, `INFO`, `WARNING`, `ERROR`                                  |
@@ -84,12 +84,31 @@ The worker needs these as well (the API does not: it never touches the queue):
 | --------------------------- | -------- | ------- | ------------------------------------------------------------------------ |
 | `SQS_QUEUE_URL`             | yes      |         | the main queue's URL                                                     |
 | `SQS_DLQ_URL`               | yes      |         | the dead-letter queue's URL                                              |
-| `AWS_REGION`                | yes      |         | the queues' region                                                       |
+| `AWS_REGION`                | yes      |         | the queues' region (and Bedrock's), e.g. `eu-west-1`                     |
 | `SQS_VISIBILITY_SECONDS`    | no       | `120`   | how long a received message stays hidden; a batch must finish within it  |
 | `SQS_MAX_RECEIVES`          | no       | `5`     | must equal the queue's `maxReceiveCount`; the worker checks it at start  |
 | `QUEUE_STALE_MINUTES`       | no       | `30`    | an item stuck this long gets a new message; must exceed visibility × max |
 | `DISPATCH_INTERVAL_SECONDS` | no       | `5`     | how often the dispatcher looks for new items                             |
 | `AWS_ENDPOINT_URL_SQS`      | no       | AWS     | botocore's own variable: only for ElasticMQ (`http://elasticmq:9324`)    |
+
+With `AI_PROVIDER=bedrock` (the worker and the eval):
+
+| Variable                        | Required | Default                    | Meaning                                                |
+| ------------------------------- | -------- | -------------------------- | ------------------------------------------------------ |
+| `AWS_REGION`                    | yes      |                            | the source Region of the calls, e.g. `eu-west-1`       |
+| `BEDROCK_MODEL_ID`              | no       | `eu.amazon.nova-lite-v1:0` | the model, as an inference profile                     |
+| `BEDROCK_READ_TIMEOUT_SECONDS`  | no       | `30`                       | how long one attempt may wait for the answer           |
+| `BEDROCK_CALL_BUDGET_SECONDS`   | no       | `90`                       | one call, every retry included, ends within this       |
+| `BEDROCK_PRICE_INPUT_PER_MTOK`  | no       | `0.078`                    | USD per million input tokens, only for the eval's cost |
+| `BEDROCK_PRICE_OUTPUT_PER_MTOK` | no       | `0.312`                    | USD per million output tokens, likewise                |
+
+The provider is model-independent. **Claude Haiku 4.5** works too: an account owner first submits Anthropic's use
+case form once (Bedrock console, model catalog, an Anthropic model), then set
+`BEDROCK_MODEL_ID=eu.anthropic.claude-haiku-4-5-20251001-v1:0` and the prices to `1.10` / `5.50`. Nova Lite is the
+default because it needs no such form.
+
+The worker refuses to start unless `SQS_VISIBILITY_SECONDS` ≥ `BEDROCK_CALL_BUDGET_SECONDS` + 30, so a message is never
+delivered again while its first provider call still runs (the defaults fit exactly: 90 + 30 = 120).
 
 Credentials come only from boto3's default chain (Pod Identity on the platform); the app reads no key. For ElasticMQ,
 which ignores the signature but still needs a signed request, compose sets dummy `AWS_ACCESS_KEY_ID` and
@@ -185,7 +204,16 @@ list (each with a confidence) and a one-line summary. The schema is `ai/schema.p
 `vocabulary.py`, so a provider cannot answer with anything the database refuses. Every item of a batch is checked on
 its own: a missing or invalid answer fails that item only.
 
-- **Providers:** `fake` (keyword-based, deterministic, free; for local runs and the tests) and, from A6, `bedrock`.
+- **Providers:** `fake` (keyword-based, deterministic, free; for local runs and the tests) and `bedrock` (Amazon Nova
+  Lite by default, or Claude Haiku 4.5, through the Converse API; one call per batch of up to 10, a forced tool whose
+  schema is built from `ItemTags`, with only the JSON Schema keywords every model accepts).
+- **The texts are data, not instructions:** they travel only in the user message, as JSON inside `<items>` tags; the
+  system prompt says so, and the only way to answer is the tool. The eval's `injection` rows measure how well this
+  holds.
+- **Retries** (bedrock): throttling, timeouts and 5xx errors are retried with exponential backoff (full jitter, at most
+  20 s per wait), but only while the call still fits into `BEDROCK_CALL_BUDGET_SECONDS`. Access denied, an unknown
+  model or a validation error is not retried: the worker puts the batch back, backs off, and after three such
+  refusals in a row its `/readyz` answers `503 provider unavailable`.
 - **The star rating is never sent:** the mismatch list compares the stars with the sentiment read from the text.
 - **Masking** (`MASK_PII`, on by default): e-mail addresses become `[email]`, phone numbers `[phone]`, before the text
   leaves the app. The database keeps the original. Turning it off logs a warning at start.
@@ -205,6 +233,23 @@ something.
 uv run feedback-insights eval --sample 500 --seed 1      # one JSON report on stdout
 docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate eval --data-dir /data
 ```
+
+`--split dev|test` draws the sample from one of two fixed, disjoint halves of the 4,000 items: tune a prompt on
+`dev`, report the numbers of `test`, run once. With a paid provider the command is guarded:
+
+- `--sample N` is required, with N at most 1,000;
+- without `--yes` nothing is called: it prints the estimated calls, tokens and cost and exits;
+- with `--yes` the report adds the real `usage` (calls, input and output tokens) and `costUsd`.
+
+```bash
+# from your own terminal, with your own AWS credentials (default chain); estimate first:
+AI_PROVIDER=bedrock AWS_REGION=eu-west-1 uv run feedback-insights eval --split dev --sample 50 --seed 1
+# then the same with --yes to really call Bedrock
+```
+
+With Nova Lite the estimate is about $0.04 per 1,000 items (about 1,250 input and 900 output tokens per call of 10
+items, at $0.078 and $0.312 per million); with Haiku 4.5 about $0.70. The prices are not from an official page (AWS's
+pricing page cannot be read by a program), so the real cost is checked in Cost Explorer.
 
 ## The worker
 
@@ -232,7 +277,8 @@ A person's topics are never touched; a review made while the provider runs wins.
 deliveries SQS moves the message to the dead-letter queue, and the drain marks the item `failed`.
 
 - **Health:** `GET /healthz` (the loop started a round in the last `SQS_VISIBILITY_SECONDS` + 60 s), `GET /readyz`
-  (the database answers), `GET /metrics`, on `PORT` (8080; 8081 on the host in compose).
+  (the database answers, and the provider has not refused three batches in a row), `GET /metrics`, on `PORT` (8080;
+  8081 on the host in compose).
 - **Start check:** the worker reads the main queue's redrive policy and refuses to start if `maxReceiveCount` differs
   from `SQS_MAX_RECEIVES`.
 - **Shutdown:** on SIGTERM the batch in hand is finished, messages received after the signal are handed back
@@ -317,6 +363,8 @@ The worker's own (on its port 8080):
 | `worker_items_total`             | `result` (`done`, `retry`, `skipped`, `busy`, `failed`)    |
 | `worker_batch_duration_seconds`  |                                                            |
 | `provider_call_duration_seconds` | `model`                                                    |
+| `provider_tokens_total`          | `model`, `direction` (`input`, `output`)                   |
+| `provider_retries_total`         | `model`, `reason` (`ThrottlingException`, `network`, ...)  |
 | `dispatcher_items_total`         | `kind` (`new`, `stale`)                                    |
 | `queue_errors_total`             | `operation` (`send_message_batch`, `receive_message`, ...) |
 | `worker_loop_errors_total`       |                                                            |

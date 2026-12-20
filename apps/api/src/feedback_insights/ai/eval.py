@@ -68,6 +68,29 @@ def load_sample(data_dir: Path) -> tuple[list[ItemIn], dict[str, Truth]]:
     return items, truth
 
 
+# Fixed in the code, not a flag: the dev and test halves must stay the same
+# halves across runs, or a "test" item could have been seen while tuning.
+SPLIT_SEED = 6_2026
+SPLITS = ("dev", "test")
+
+
+def split(items: Sequence[ItemIn], which: str) -> list[ItemIn]:
+    """One of two disjoint, stable halves of the items, in file order.
+
+    The prompt is tuned on "dev"; the numbers that are reported come from
+    "test", run once. Two random samples drawn with different seeds would
+    overlap (two samples of 500 out of 4,000 share about 60 items), so the
+    halves are split first and the sample is drawn inside one half. The split
+    depends only on the set of ids, not on the file's order."""
+    if which not in SPLITS:
+        raise ValueError(f"unknown split: {which}")
+    ids = sorted(item.id for item in items)
+    # Not for security: a repeatable split.
+    random.Random(SPLIT_SEED).shuffle(ids)  # noqa: S311
+    half = set(ids[: len(ids) // 2]) if which == "dev" else set(ids[len(ids) // 2 :])
+    return [item for item in items if item.id in half]
+
+
 def choose(items: Sequence[ItemIn], sample: int | None, seed: int) -> list[ItemIn]:
     """A reproducible random sample (the same seed, the same items), in file order."""
     if sample is None or sample >= len(items):
@@ -170,6 +193,11 @@ def run_eval(
         "provider": {"modelId": provider.model_id, "promptVersion": provider.prompt_version},
         "masked": mask,
         "batchSize": batch_size,
+        "usage": {
+            "calls": result.usage.calls,
+            "inputTokens": result.usage.input_tokens,
+            "outputTokens": result.usage.output_tokens,
+        },
         **score(keys, truth, result),
         "byKind": {kind: _short(score(k, truth, result)) for kind, k in sorted(by_kind.items())},
     }
