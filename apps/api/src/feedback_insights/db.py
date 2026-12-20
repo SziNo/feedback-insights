@@ -6,10 +6,11 @@ recycled after 30 minutes for the same reason.
 """
 
 import ssl
+from contextlib import AbstractContextManager
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Connection, Engine, create_engine, text
 
 from feedback_insights.settings import Settings
 
@@ -56,6 +57,18 @@ def ping(engine: Engine) -> None:
     """Raise if the database does not answer."""
     with engine.connect() as conn:
         conn.execute(text("SELECT 1"))
+
+
+def begin_read_committed(engine: Engine) -> AbstractContextManager[Connection]:
+    """A transaction in READ COMMITTED, for the worker.
+
+    MySQL's default (REPEATABLE READ) also locks the gaps next to the rows a
+    statement searches, even when it finds none. Two workers writing different
+    items then lock each other's gaps in feedback_topic and deadlock (seen in the
+    first two-worker run). READ COMMITTED locks only the rows themselves; every
+    worker write is a single-row check-and-set, so it needs nothing more.
+    """
+    return engine.execution_options(isolation_level="READ COMMITTED").begin()
 
 
 def utc_now() -> datetime:

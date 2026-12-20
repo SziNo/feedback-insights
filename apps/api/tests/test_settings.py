@@ -7,7 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from feedback_insights.cli import load_settings
-from feedback_insights.settings import AiSettings, Settings
+from feedback_insights.settings import AiSettings, Settings, WorkerSettings
 
 
 def test_valid_environment_gives_defaults(make_settings: Callable[..., Settings]) -> None:
@@ -125,3 +125,65 @@ def test_ai_settings_alone_need_no_database(monkeypatch: pytest.MonkeyPatch) -> 
     settings = load_settings(AiSettings)
     assert settings.ai_batch_size == 5
     assert not isinstance(settings, Settings)
+
+
+def test_worker_settings_have_defaults(
+    make_worker_settings: Callable[..., WorkerSettings],
+) -> None:
+    settings = make_worker_settings()
+    assert settings.sqs_visibility_seconds == 120
+    assert settings.sqs_max_receives == 5
+    assert settings.queue_stale_minutes == 30
+    assert settings.dispatch_interval_seconds == 5
+
+
+def test_the_api_needs_no_queue_variables(make_settings: Callable[..., Settings]) -> None:
+    # The api never touches a queue: its role on the platform has no SQS permission.
+    assert not hasattr(make_settings(), "sqs_queue_url")
+
+
+@pytest.mark.parametrize("missing", ["SQS_QUEUE_URL", "SQS_DLQ_URL", "AWS_REGION"])
+def test_worker_needs_the_queues_and_the_region(
+    make_worker_settings: Callable[..., WorkerSettings],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    missing: str,
+) -> None:
+    make_worker_settings()
+    monkeypatch.delenv(missing)
+    with pytest.raises(SystemExit):
+        load_settings(WorkerSettings)
+    report = json.loads(capsys.readouterr().err)
+    assert {p["variable"] for p in report["errors"]} == {missing}
+
+
+@pytest.mark.parametrize(
+    ("visibility", "receives", "stale", "ok"),
+    [
+        ("120", "5", "30", True),  # 10 minutes of deliveries, 30 minutes to stale
+        ("120", "5", "11", True),
+        ("120", "5", "10", False),  # equal is not enough: the last delivery may still run
+        ("600", "5", "30", False),
+    ],
+)
+def test_stale_threshold_must_outlive_every_delivery(
+    make_worker_settings: Callable[..., WorkerSettings],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    visibility: str,
+    receives: str,
+    stale: str,
+    ok: bool,
+) -> None:
+    make_worker_settings()  # sets the base environment
+    monkeypatch.setenv("SQS_VISIBILITY_SECONDS", visibility)
+    monkeypatch.setenv("SQS_MAX_RECEIVES", receives)
+    monkeypatch.setenv("QUEUE_STALE_MINUTES", stale)
+    if ok:
+        assert load_settings(WorkerSettings).queue_stale_minutes == int(stale)
+        return
+    with pytest.raises(SystemExit):
+        load_settings(WorkerSettings)
+    report = json.loads(capsys.readouterr().err)
+    assert report["errors"][0]["variable"] is None
+    assert "QUEUE_STALE_MINUTES" in report["errors"][0]["problem"]

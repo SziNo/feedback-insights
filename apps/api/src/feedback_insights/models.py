@@ -1,9 +1,10 @@
 """The database tables (SQLAlchemy 2, typed).
 
 The core of the domain (feedback items, the fixed topic list and the link between
-them, A2), the login tables (users, sessions, failed logins, A3) and the import and
-export records (A4). The other tables (corrections, digests) are added in the phase
-whose feature uses them, each with its own migration.
+them, A2), the login tables (users, sessions, failed logins, A3), the import and
+export records (A4) and an item's queue state (A5b). The other tables
+(corrections, digests) are added in the phase whose feature uses them, each with
+its own migration.
 
 All times are UTC. MySQL DATETIME holds no time zone, so every connection sets its
 session time zone to UTC (see db.py) and the code only writes UTC values.
@@ -118,11 +119,20 @@ class Feedback(Base):
     # Stars (1-5) from app reviews and surveys; NULL elsewhere.
     rating: Mapped[int | None] = mapped_column(SmallInteger)
 
-    # The processing state; indexed because the worker and the dashboard look
-    # items up by it.
+    # The processing state. "new" is the worker's outbox: its dispatcher sends a
+    # queue message for every new item (see worker/dispatch.py). Indexed alone,
+    # because InnoDB makes that (status, id): the dispatcher's "oldest new items
+    # first" then reads and locks only the rows it takes.
     status: Mapped[Status] = mapped_column(
         str_enum(Status, "status"), server_default=Status.NEW.value, index=True
     )
+    # When the status last changed (NULL for an item never touched by the
+    # worker). A claim older than the visibility timeout is dead; an item stuck
+    # longer than QUEUE_STALE_MINUTES gets a new message.
+    status_changed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # Why the last attempt failed: field names and short reasons, never the text
+    # (a model's answer may quote personal data).
+    last_error: Mapped[str | None] = mapped_column(String(255))
 
     # The AI's tags: NULL until the item is processed.
     sentiment: Mapped[Sentiment | None] = mapped_column(str_enum(Sentiment, "sentiment"))

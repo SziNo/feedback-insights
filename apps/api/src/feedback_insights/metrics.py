@@ -41,3 +41,53 @@ EXPORTS = Counter(
     "exports_total",
     "CSV exports of the feedback list.",
 )
+
+# --- the worker ----------------------------------------------------------------
+
+# Items the worker handled, by result: done (tagged), retry (an error, the
+# message comes back), skipped (nothing to do: already done, reviewed by a
+# person, or gone), busy (another worker holds it), failed (the dead-letter queue
+# gave up on it).
+WORKER_ITEMS = Counter(
+    "worker_items_total",
+    "Feedback items handled by the worker, by result.",
+    ["result"],
+)
+
+WORKER_BATCH_DURATION = Histogram(
+    "worker_batch_duration_seconds",
+    "Time to handle one received batch: claim, tag, write.",
+    buckets=(0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0),
+)
+
+# One observation per provider call (one batch of items): with Bedrock (A6) this
+# is the model's latency, the slowest part of the worker.
+PROVIDER_CALL_DURATION = Histogram(
+    "provider_call_duration_seconds",
+    "Time of one provider call (one batch of items), by provider model.",
+    ["model"],
+    buckets=(0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0),
+)
+
+# Failed queue calls, by operation (send, receive, delete, ...). A steady rise
+# means SQS is unreachable or a permission is missing.
+QUEUE_ERRORS = Counter(
+    "queue_errors_total",
+    "Failed calls to the message queue, by operation.",
+    ["operation"],
+)
+
+# Messages the dispatcher sent, by kind: new (first message of an item) or stale
+# (a new message for an item whose earlier one can no longer arrive).
+DISPATCHED_ITEMS = Counter(
+    "dispatcher_items_total",
+    "Queue messages sent by the dispatcher, by kind.",
+    ["kind"],
+)
+
+# Errors of a whole loop round (database or queue down, or a bug); the worker
+# waits and tries again.
+WORKER_LOOP_ERRORS = Counter(
+    "worker_loop_errors_total",
+    "Worker loop rounds that ended with an error.",
+)

@@ -274,3 +274,48 @@ bad_sort` for relevance without a search.
   silencing the rule.
 - The fake provider's keywords were written once and not tuned on the eval's results. Its numbers are high anyway;
   tuning them would only make a meaningless number look better.
+
+## Phase A5b: migration 0004, SQS (ElasticMQ), the worker, the dead-letter queue
+
+### Done on its own
+
+- Planned A5b from the decisions recorded in A5a; asked one question (the redrive start check, which needs one more
+  permission), Szino chose a hard refusal.
+- Chose ElasticMQ 1.7.1 (2.0.0 is still a release candidate) and pinned it by its multi-arch digest in compose, CI
+  and the smoke test.
+- Checked the dispatcher's queries with `EXPLAIN` on 4,000 rows, and the tests with seven deliberate mutations; each
+  broke at least one test.
+- Ran the whole sample through compose twice: one worker, then two workers with a SIGTERM to one of them mid-run.
+
+### Corrected or added by Szino
+
+- After the plan: the memory queue must be for tests only (no setting may start a worker with it), and every test of
+  the queue's behaviour must run against a real ElasticMQ. It went into `tests/`, records only, and imitates nothing.
+
+### Changed from the approved plan
+
+- **No new index.** The plan replaced the index on `status` with `(status, status_changed_at)`; the two-dispatcher test
+  failed, because MySQL then sorted and locked every `new` row. The index on `status` (really `(status, id)`) serves
+  both queries, so `0004` only adds two columns.
+- **READ COMMITTED for every worker transaction** (the plan had it only implicitly, for the dispatcher), after a
+  deadlock in the first two-worker run.
+- **The claim time is the time before the receive,** and a claim exactly the visibility timeout old counts as dead.
+- **Compose publishes ElasticMQ on `127.0.0.1:9324`** for a worker run outside Docker, so the test ElasticMQ moved to
+  9325 (like MySQL: 3306 for compose, 3307 for the tests).
+
+### Unsure or wrong
+
+- **The deadlock and the wasted delivery were found only by the compose run with two workers,** not by the first
+  version of the tests. Both now have a test that fails without the fix. The unit tests had all passed.
+- **Wrote a drain test that pinned the wrong rule** (a reviewed item in flight becoming `failed`), against Szino's
+  rule that the drain never spoils a reviewed item. Noticed it while writing, fixed the code and the test.
+- **`docker compose kill worker` stopped both worker containers** (the second one, started with `compose run`, belongs
+  to the same service); the first SIGTERM test was therefore not what it claimed to be. Repeated with `docker kill` on
+  one container.
+- An insert-blocking test was meant to prove the dispatcher's READ COMMITTED; it passes under REPEATABLE READ too (the
+  `LIMIT` ends the locked range early). Its comment now says so; the two-dispatcher and the two-writer tests are the
+  ones that fail without READ COMMITTED.
+- The image grew by about 60 MB (boto3 and botocore). Trimming botocore's data files was not attempted; it would be
+  fragile for a small gain.
+- The compose runs used `.env.example` under a separate project name (`fi-a5b-e2e`), which was taken down with its
+  volume afterwards. They rebuilt the `feedback-insights-api:local` tag from this branch.

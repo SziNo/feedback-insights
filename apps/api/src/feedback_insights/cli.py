@@ -1,7 +1,7 @@
 """The single entry point of the image: `feedback-insights <command>`.
 
-One image runs as several processes on the platform (api, migrate, cleanup,
-import-csv and eval now; worker and digest in later phases); the command decides
+One image runs as several processes on the platform (api, worker, migrate,
+cleanup, import-csv and eval now; digest in a later phase); the command decides
 which.
 argparse is enough for a few subcommands and adds no dependency.
 """
@@ -9,7 +9,9 @@ argparse is enough for a few subcommands and adds no dependency.
 import argparse
 import json
 import logging
+import signal
 import sys
+import threading
 from datetime import date
 from pathlib import Path
 
@@ -27,8 +29,12 @@ from feedback_insights.generator.write import write_all
 from feedback_insights.imports.parse import FileError
 from feedback_insights.imports.service import ImportBusyError, error_dicts, run_import
 from feedback_insights.logs import configure_logging
-from feedback_insights.settings import AiSettings, Settings
+from feedback_insights.queue.base import QueueError
+from feedback_insights.queue.sqs import SqsQueue, make_sqs_client, max_receive_count, queue_name
+from feedback_insights.settings import AiSettings, Settings, WorkerSettings
 from feedback_insights.vocabulary import ImportSource
+from feedback_insights.worker.health import HealthServer
+from feedback_insights.worker.loop import Worker
 
 # The platform gives a pod 30 seconds after SIGTERM before it is killed; the
 # brief's budget is 25. uvicorn stops taking connections at once and waits at
@@ -43,8 +49,13 @@ def load_settings[S: AiSettings](cls: type[S]) -> S:
         # One readable JSON line naming the bad variables, then exit 1. Only
         # field names and messages are printed, never the values: one of them
         # may be the database password.
+        # A rule across several variables (a model validator) has no location;
+        # its message names the variables itself.
         problems = [
-            {"variable": "_".join(str(p) for p in err["loc"]).upper(), "problem": err["msg"]}
+            {
+                "variable": "_".join(str(p) for p in err["loc"]).upper() or None,
+                "problem": err["msg"],
+            }
             for err in exc.errors()
         ]
         print(
@@ -70,6 +81,82 @@ def run_api() -> None:
         log_config=None,
         timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS,
     )
+
+
+def check_redrive(settings: WorkerSettings) -> None:
+    """Refuse to start when SQS_MAX_RECEIVES is not the queue's maxReceiveCount:
+    the stale threshold (see WorkerSettings) is only safe if both agree."""
+    log = logging.getLogger("startup")
+    client = make_sqs_client(settings.aws_region)
+    try:
+        actual = max_receive_count(client, settings.sqs_queue_url)
+    except QueueError as exc:
+        log.error("cannot read the queue's redrive policy", extra={"error": str(exc)})
+        raise SystemExit(1) from None
+    if actual != settings.sqs_max_receives:
+        log.error(
+            "SQS_MAX_RECEIVES does not match the queue",
+            extra={
+                "queue": queue_name(settings.sqs_queue_url),
+                "maxReceiveCount": actual,
+                "sqsMaxReceives": settings.sqs_max_receives,
+            },
+        )
+        raise SystemExit(1)
+
+
+def run_worker() -> None:
+    settings = load_settings(WorkerSettings)
+    configure_logging(settings.log_level)
+    log = logging.getLogger("startup")
+    log_masking(settings)
+    check_redrive(settings)
+
+    client = make_sqs_client(settings.aws_region)
+    engine = create_db_engine(settings)
+    worker = Worker(
+        engine,
+        SqsQueue(client, settings.sqs_queue_url),
+        SqsQueue(client, settings.sqs_dlq_url),
+        make_provider(settings),
+        clock=utc_now,
+        visibility_seconds=settings.sqs_visibility_seconds,
+        stale_minutes=settings.queue_stale_minutes,
+        dispatch_interval_seconds=settings.dispatch_interval_seconds,
+        # SQS hands out at most 10 messages per receive.
+        batch_size=min(settings.ai_batch_size, 10),
+        mask=settings.mask_pii,
+    )
+    # A round can take as long as one batch may (the visibility timeout); only a
+    # loop silent for longer than that, plus a margin, counts as stuck.
+    health = HealthServer(
+        settings.port,
+        engine,
+        beat_age=lambda: worker.monotonic() - worker.last_beat,
+        max_beat_age=settings.sqs_visibility_seconds + 60,
+    )
+    stop = threading.Event()
+
+    def _on_signal(signum: int, _frame: object) -> None:
+        log.info("stopping", extra={"signal": signal.Signals(signum).name})
+        stop.set()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+    health.start()
+    log.info(
+        "starting worker",
+        extra={
+            "port": settings.port,
+            "queue": queue_name(settings.sqs_queue_url),
+            "provider": settings.ai_provider,
+        },
+    )
+    try:
+        worker.run(stop)
+    finally:
+        health.stop()
+        engine.dispose()
 
 
 def run_migrate() -> None:
@@ -218,6 +305,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="feedback-insights")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("api", help="run the HTTP API on port 8080")
+    commands.add_parser("worker", help="tag new items through the queue (health on port 8080)")
     commands.add_parser("migrate", help="bring the database schema to the newest version")
     create_admin = commands.add_parser("create-admin", help="create an admin user")
     create_admin.add_argument("--username", required=True)
@@ -254,6 +342,8 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.command == "api":
         run_api()
+    elif args.command == "worker":
+        run_worker()
     elif args.command == "migrate":
         run_migrate()
     elif args.command == "create-admin":

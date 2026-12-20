@@ -1,9 +1,10 @@
-# Local development. It grows phase by phase: ElasticMQ and the worker come in A5,
-# the gateway and the frontend in A9.
+# Local development. It grows phase by phase: the gateway and the frontend come
+# in A9.
 #
 #   cp .env.example .env    # then change the passwords
-#   docker compose up --build   # migrate runs once, then the api starts
-#   curl localhost:8080/readyz
+#   docker compose up --build   # migrate runs once, then the api and the worker start
+#   curl localhost:8080/readyz   # the api
+#   curl localhost:8081/healthz  # the worker
 #   docker compose run --rm migrate create-admin --username admin   # the first admin
 #   docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate import-csv /data/feedback.csv
 
@@ -32,6 +33,30 @@ services:
           "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent",
         ]
       interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # SQS for local runs: the main queue and its dead-letter queue, as Terraform
+  # creates them on AWS (see compose/elasticmq.conf).
+  elasticmq:
+    image: softwaremill/elasticmq-native:1.7.1@sha256:e4580ab9ad1bd5cd37b4ba04911bc5ccc8cd2d9ab4de56ece65acee71c24e05c
+    volumes:
+      - ./compose/elasticmq.conf:/opt/elasticmq.conf:ro
+    ports:
+      # Only on this machine; for a worker run outside Docker.
+      - "127.0.0.1:9324:9324"
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "-q",
+          "-O",
+          "/dev/null",
+          "http://127.0.0.1:9324/?Action=ListQueues",
+        ]
+      interval: 3s
       timeout: 3s
       retries: 20
 
@@ -83,6 +108,44 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+
+  # Tags the items: its dispatcher sends a message for every new item, it
+  # receives them back from the queue and writes the tags. Several copies are
+  # safe: `docker compose up --scale worker=2` (without the port line below).
+  worker:
+    build: ./apps/api
+    image: feedback-insights-api:local
+    command: ["worker"]
+    environment:
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_NAME: ${DB_NAME:?set it in .env}
+      DB_USER: ${DB_USER:?set it in .env}
+      DB_PASSWORD: ${DB_PASSWORD:?set it in .env}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      SQS_QUEUE_URL: http://elasticmq:9324/000000000000/feedback
+      SQS_DLQ_URL: http://elasticmq:9324/000000000000/feedback-dlq
+      AWS_REGION: eu-central-1
+      # botocore's own variable: only the endpoint differs from AWS, not the code.
+      AWS_ENDPOINT_URL_SQS: http://elasticmq:9324
+      # ElasticMQ ignores the signature, but boto3 signs every request and needs
+      # some credentials to do it. Dummy values, for the local queue only; on the
+      # platform the worker gets its access from Pod Identity, never from keys.
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+    ports:
+      # The worker's health and metrics; 8080 inside, like every pod.
+      - "127.0.0.1:8081:8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      elasticmq:
+        condition: service_healthy
 
 volumes:
   mysql-data:

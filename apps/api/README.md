@@ -11,7 +11,7 @@ The backend: one Python package and one container image. The command decides wha
 | `feedback-insights cleanup`                      | deletes expired sessions and old failed-login rows (later a CronJob) | A3    |
 | `feedback-insights import-csv FILE [--dry-run]`  | the API's CSV import from a file, without a login; prints the report | A4    |
 | `feedback-insights eval [--sample N] [--seed S]` | tags the sample files, compares with the ground truth (no database)  | A5    |
-| `worker`                                         | the queue worker                                                     | A5    |
+| `feedback-insights worker`                       | tags new items through the queue; health and metrics on port 8080    | A5    |
 | `digest`                                         | the weekly digest                                                    | A7    |
 
 ## Endpoints
@@ -74,9 +74,26 @@ variable (never its value) and exit code 1.
 | `IMPORT_MAX_ROWS`      | no       | `50000`                     | the most data rows in one CSV; `422 too_many_rows` above it          |
 | `AI_PROVIDER`          | no       | `fake`                      | who tags the items; only `fake` until the Bedrock provider (A6)      |
 | `MASK_PII`             | no       | `true`                      | mask e-mails and phone numbers before a text goes to the provider    |
-| `AI_BATCH_SIZE`        | no       | `10`                        | items per provider call (1–20)                                       |
+| `AI_BATCH_SIZE`        | no       | `10`                        | items per provider call (1–20); the worker takes at most 10 at once  |
 | `LOG_LEVEL`            | no       | `INFO`                      | `DEBUG`, `INFO`, `WARNING`, `ERROR`                                  |
 | `PORT`                 | no       | `8080`                      | the HTTP port                                                        |
+
+The worker needs these as well (the API does not: it never touches the queue):
+
+| Variable                    | Required | Default | Meaning                                                                  |
+| --------------------------- | -------- | ------- | ------------------------------------------------------------------------ |
+| `SQS_QUEUE_URL`             | yes      |         | the main queue's URL                                                     |
+| `SQS_DLQ_URL`               | yes      |         | the dead-letter queue's URL                                              |
+| `AWS_REGION`                | yes      |         | the queues' region                                                       |
+| `SQS_VISIBILITY_SECONDS`    | no       | `120`   | how long a received message stays hidden; a batch must finish within it  |
+| `SQS_MAX_RECEIVES`          | no       | `5`     | must equal the queue's `maxReceiveCount`; the worker checks it at start  |
+| `QUEUE_STALE_MINUTES`       | no       | `30`    | an item stuck this long gets a new message; must exceed visibility × max |
+| `DISPATCH_INTERVAL_SECONDS` | no       | `5`     | how often the dispatcher looks for new items                             |
+| `AWS_ENDPOINT_URL_SQS`      | no       | AWS     | botocore's own variable: only for ElasticMQ (`http://elasticmq:9324`)    |
+
+Credentials come only from boto3's default chain (Pod Identity on the platform); the app reads no key. For ElasticMQ,
+which ignores the signature but still needs a signed request, compose sets dummy `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` values for the local worker only.
 
 ## Login and roles
 
@@ -189,20 +206,57 @@ uv run feedback-insights eval --sample 500 --seed 1      # one JSON report on st
 docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate eval --data-dir /data
 ```
 
+## The worker
+
+`feedback-insights worker` runs one loop in one thread; several copies share the work through the queue.
+
+1. **Drain** (every 30 s): messages in the dead-letter queue mark their item `failed` (`last_error`), but only if it is
+   still `queued` or `processing` and no person reviewed it.
+2. **Dispatch** (every `DISPATCH_INTERVAL_SECONDS`): up to 500 `new` items, and items stuck in `queued` or
+   `processing` for `QUEUE_STALE_MINUTES`, get a message each (`{"feedbackId": 123}`) and become `queued`. The rows
+   are picked with `FOR UPDATE SKIP LOCKED`, so two workers never pick the same item.
+3. **Receive and process:** up to 10 messages (5 s long poll). Each item is claimed (`processing`), the batch is
+   tagged in one provider call, the tags are written (`done`), and the messages are deleted.
+
+SQS delivers a message at least once, so the item's row decides, never the message:
+
+| The item is ...                                    | The worker ...                                                |
+| -------------------------------------------------- | ------------------------------------------------------------- |
+| `queued`                                           | claims and tags it                                            |
+| `processing`, claimed at least the visibility ago  | takes it over (the worker that held it died)                  |
+| `processing`, claimed more recently                | leaves the message; it comes back later and finds it done     |
+| `done`, `failed`, `new`, reviewed, or deleted      | deletes the message                                           |
+| tagged with an error (or the provider call failed) | sets it back to `queued` with `last_error`; the message stays |
+
+A person's topics are never touched; a review made while the provider runs wins. After `SQS_MAX_RECEIVES` failed
+deliveries SQS moves the message to the dead-letter queue, and the drain marks the item `failed`.
+
+- **Health:** `GET /healthz` (the loop started a round in the last `SQS_VISIBILITY_SECONDS` + 60 s), `GET /readyz`
+  (the database answers), `GET /metrics`, on `PORT` (8080; 8081 on the host in compose).
+- **Start check:** the worker reads the main queue's redrive policy and refuses to start if `maxReceiveCount` differs
+  from `SQS_MAX_RECEIVES`.
+- **Shutdown:** on SIGTERM the batch in hand is finished, messages received after the signal are handed back
+  (visibility 0), and the worker exits; within about 10 seconds even when the database hangs.
+- **Errors:** a database or queue outage does not stop the loop; it waits 1, 2, 4 ... up to 30 seconds and goes on.
+
+> **IAM for the platform:** the worker's Pod Identity role needs, on the main queue, `sqs:SendMessage`,
+> `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:ChangeMessageVisibility` and `sqs:GetQueueAttributes` (the start
+> check); on the dead-letter queue `sqs:ReceiveMessage` and `sqs:DeleteMessage`. The API's role needs no SQS permission.
+
 ## Database
 
 Eight tables so far; the others (corrections, digests) come with the phase whose feature uses them.
 
-| Table            | What                                                                                                                            |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `feedback`       | one item: channel, product, text, `received_at` (UTC), `rating`; its status; the AI's tags with `model_id` and `prompt_version` |
-| `topic`          | the fixed topic list (10 rows, written by the migration)                                                                        |
-| `app_user`       | a user: username, argon2id hash, role, active, must change password, failed-login counter and lock                              |
-| `user_session`   | a logged-in browser: SHA-256 of the token, CSRF token, idle and absolute expiry, IP, user agent                                 |
-| `login_failure`  | one failed login by client IP, for the per-IP limit                                                                             |
-| `feedback_topic` | an item's topics, each with `source` (`ai` or `human`) and the AI's `confidence`                                                |
-| `import_job`     | one CSV import: who, from where (`api`/`cli`), status, the counts and the first 100 row errors                                  |
-| `export_log`     | one export: who, the filters, how many rows                                                                                     |
+| Table            | What                                                                                                                                                                  |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `feedback`       | one item: channel, product, text, `received_at` (UTC), `rating`; its status, `status_changed_at` and `last_error`; the AI's tags with `model_id` and `prompt_version` |
+| `topic`          | the fixed topic list (10 rows, written by the migration)                                                                                                              |
+| `app_user`       | a user: username, argon2id hash, role, active, must change password, failed-login counter and lock                                                                    |
+| `user_session`   | a logged-in browser: SHA-256 of the token, CSRF token, idle and absolute expiry, IP, user agent                                                                       |
+| `login_failure`  | one failed login by client IP, for the per-IP limit                                                                                                                   |
+| `feedback_topic` | an item's topics, each with `source` (`ai` or `human`) and the AI's `confidence`                                                                                      |
+| `import_job`     | one CSV import: who, from where (`api`/`cli`), status, the counts and the first 100 row errors                                                                        |
+| `export_log`     | one export: who, the filters, how many rows                                                                                                                           |
 
 The fixed values (channels, statuses, sentiments, urgencies, topics) are in `vocabulary.py`; the columns are `VARCHAR`
 with a `CHECK` constraint, so the database itself refuses anything else. All times are UTC: every connection sets its
@@ -214,7 +268,7 @@ compose), never at app start. A MySQL lock (`GET_LOCK`) makes a second run wait 
 ```bash
 cd apps/api
 # change models.py, then, against a database at the current head:
-uv run --env-file .env alembic revision --autogenerate --rev-id 0004 -m "what changed"
+uv run --env-file .env alembic revision --autogenerate --rev-id 0005 -m "what changed"
 # read and tidy the generated file; the tests check that models and migrations agree
 ```
 
@@ -256,16 +310,28 @@ the metrics.
 | `import_rows_total`             | `result` (`new`, `duplicate`, `invalid`)         |
 | `exports_total`                 |                                                  |
 
+The worker's own (on its port 8080):
+
+| Metric                           | Labels                                                     |
+| -------------------------------- | ---------------------------------------------------------- |
+| `worker_items_total`             | `result` (`done`, `retry`, `skipped`, `busy`, `failed`)    |
+| `worker_batch_duration_seconds`  |                                                            |
+| `provider_call_duration_seconds` | `model`                                                    |
+| `dispatcher_items_total`         | `kind` (`new`, `stale`)                                    |
+| `queue_errors_total`             | `operation` (`send_message_batch`, `receive_message`, ...) |
+| `worker_loop_errors_total`       |                                                            |
+
 `route` is the route template (`/api/items/{item_id}`), or `unmatched`, never the raw path.
 
 ## Run it
 
-With Docker, from the repository root (MySQL and the API):
+With Docker, from the repository root (MySQL, ElasticMQ, the API and the worker):
 
 ```bash
 cp .env.example .env        # then change the passwords
-docker compose up --build   # migrate runs once, then the api starts
-curl localhost:8080/readyz
+docker compose up --build   # migrate runs once, then the api and the worker start
+curl localhost:8080/readyz  # the api
+curl localhost:8081/healthz # the worker
 ```
 
 Without Docker for the API (needs [uv](https://docs.astral.sh/uv/) and a MySQL, e.g. the compose one):
@@ -275,26 +341,33 @@ cd apps/api
 cp .env.example .env
 uv run --env-file .env feedback-insights migrate
 uv run --env-file .env feedback-insights api
+# the worker, with the compose ElasticMQ (uncomment the worker lines in .env first):
+uv run --env-file .env feedback-insights worker
 ```
 
 ## Test it
 
-The tests run against a real MySQL 9.7, the same version as production:
+The tests run against a real MySQL 9.7, the same version as production, and the queue tests against a real ElasticMQ
+(visibility, redelivery and the dead-letter queue are not imitated; the worker's database tests use a recording queue
+that lives in `tests/`, not in the image):
 
 ```bash
 docker run -d --name feedback-insights-test-mysql -p 3307:3306 \
   -e MYSQL_ROOT_PASSWORD=test-only-password -e MYSQL_DATABASE=feedback_test mysql:9.7
+docker run -d --name feedback-insights-test-elasticmq -p 9325:9324 softwaremill/elasticmq-native:1.7.1
 export TEST_DATABASE_URL='mysql+pymysql://root:test-only-password@127.0.0.1:3307/feedback_test'
+export TEST_SQS_ENDPOINT=http://127.0.0.1:9325
 
 cd apps/api
 uv sync
 uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest
 ```
 
-Without `TEST_DATABASE_URL` the database tests are skipped locally; in CI they fail instead, so they can never be
-skipped silently.
+Without `TEST_DATABASE_URL` or `TEST_SQS_ENDPOINT` those tests are skipped locally; in CI they fail instead, so they
+can never be skipped silently.
 
-The image's smoke test (read-only filesystem, UID 10001, JSON logs, graceful shutdown):
+The image's smoke test, for the api and the worker (read-only filesystem, UID 10001, JSON logs, graceful shutdown;
+the worker against ElasticMQ):
 
 ```bash
 docker build -t feedback-insights-api:dev apps/api
