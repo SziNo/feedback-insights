@@ -1372,10 +1372,304 @@
           }
         }
       }
+    },
+    "/api/stats": {
+      "get": {
+        "tags": [
+          "stats"
+        ],
+        "summary": "Get Stats",
+        "operationId": "get_stats_api_stats_get",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Bucket",
+              "description": "day, week, or auto (weeks past 90 days)",
+              "default": "auto"
+            },
+            "description": "day, week, or auto (weeks past 90 days)"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "received at or after (inclusive)",
+              "title": "From"
+            },
+            "description": "received at or after (inclusive)"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "received before (exclusive)",
+              "title": "To"
+            },
+            "description": "received before (exclusive)"
+          },
+          {
+            "name": "channel",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Channel"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Channel"
+            }
+          },
+          {
+            "name": "product",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Product"
+            }
+          },
+          {
+            "name": "sentiment",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Sentiment"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Sentiment"
+            }
+          },
+          {
+            "name": "urgency",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Urgency"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Urgency"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Status"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "topic",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TopicCode"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "any of these topics",
+              "title": "Topic"
+            },
+            "description": "any of these topics"
+          },
+          {
+            "name": "humanReviewed",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Humanreviewed"
+            }
+          },
+          {
+            "name": "mismatch",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "stars and sentiment disagree",
+              "default": false,
+              "title": "Mismatch"
+            },
+            "description": "stars and sentiment disagree"
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "words in the text",
+              "title": "Q"
+            },
+            "description": "words in the text"
+          },
+          {
+            "name": "modelId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 128
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Modelid"
+            }
+          },
+          {
+            "name": "promptVersion",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 32
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Promptversion"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatsOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
     "schemas": {
+      "Bucket": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "day",
+          "week"
+        ],
+        "title": "Bucket"
+      },
       "Channel": {
         "type": "string",
         "enum": [
@@ -2230,6 +2524,45 @@
         "title": "ImportStatus",
         "description": "An import job's state. There is no \"queued\": an import runs inside its request."
       },
+      "KpisOut": {
+        "properties": {
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "tagged": {
+            "type": "integer",
+            "title": "Tagged"
+          },
+          "negative": {
+            "type": "integer",
+            "title": "Negative"
+          },
+          "highUrgency": {
+            "type": "integer",
+            "title": "Highurgency"
+          },
+          "mismatch": {
+            "type": "integer",
+            "title": "Mismatch"
+          },
+          "humanReviewed": {
+            "type": "integer",
+            "title": "Humanreviewed"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "total",
+          "tagged",
+          "negative",
+          "highUrgency",
+          "mismatch",
+          "humanReviewed"
+        ],
+        "title": "KpisOut"
+      },
       "LoginIn": {
         "properties": {
           "username": {
@@ -2501,6 +2834,41 @@
         ],
         "title": "Sentiment"
       },
+      "SentimentPointOut": {
+        "properties": {
+          "start": {
+            "type": "string",
+            "format": "date",
+            "title": "Start"
+          },
+          "positive": {
+            "type": "integer",
+            "title": "Positive"
+          },
+          "neutral": {
+            "type": "integer",
+            "title": "Neutral"
+          },
+          "negative": {
+            "type": "integer",
+            "title": "Negative"
+          },
+          "untagged": {
+            "type": "integer",
+            "title": "Untagged"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "start",
+          "positive",
+          "neutral",
+          "negative",
+          "untagged"
+        ],
+        "title": "SentimentPointOut"
+      },
       "SessionOut": {
         "properties": {
           "user": {
@@ -2531,6 +2899,39 @@
           "relevance"
         ],
         "title": "SortKey"
+      },
+      "StatsOut": {
+        "properties": {
+          "kpis": {
+            "$ref": "#/components/schemas/KpisOut"
+          },
+          "bucket": {
+            "$ref": "#/components/schemas/Bucket"
+          },
+          "sentimentOverTime": {
+            "items": {
+              "$ref": "#/components/schemas/SentimentPointOut"
+            },
+            "type": "array",
+            "title": "Sentimentovertime"
+          },
+          "topics": {
+            "items": {
+              "$ref": "#/components/schemas/TopicCountOut"
+            },
+            "type": "array",
+            "title": "Topics"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "kpis",
+          "bucket",
+          "sentimentOverTime",
+          "topics"
+        ],
+        "title": "StatsOut"
       },
       "Status": {
         "type": "string",
@@ -2622,6 +3023,44 @@
         ],
         "title": "TopicCode",
         "description": "The fixed topic list: the model may only choose from it, so tags stay filterable."
+      },
+      "TopicCountOut": {
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/TopicCode"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "count": {
+            "type": "integer",
+            "title": "Count"
+          },
+          "positive": {
+            "type": "integer",
+            "title": "Positive"
+          },
+          "neutral": {
+            "type": "integer",
+            "title": "Neutral"
+          },
+          "negative": {
+            "type": "integer",
+            "title": "Negative"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "code",
+          "label",
+          "count",
+          "positive",
+          "neutral",
+          "negative"
+        ],
+        "title": "TopicCountOut"
       },
       "TopicOut": {
         "properties": {

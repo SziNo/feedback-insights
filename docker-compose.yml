@@ -1,21 +1,25 @@
 # Local development. It grows phase by phase: the gateway and the frontend come
-# in A9.
+# in A9. The tried order is in the README ("Run it locally"):
 #
-#   cp .env.example .env    # then change the passwords
-#   docker compose up --build   # migrate runs once, then the api and the worker start
-#   curl localhost:8080/readyz   # the api
-#   curl localhost:8081/healthz  # the worker
-#   docker compose run --rm migrate create-admin --username admin   # the first admin
-#   docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate import-csv /data/feedback.csv
+#   cp .env.example .env    # then change the passwords; without it compose stops
+#                           # with "no .env file? Run cp .env.example .env"
+#   docker compose up --build -d   # migrate runs once, then the api and the worker start
+#   curl localhost:8080/readyz     # the api
+#   curl localhost:8081/healthz    # the worker
+#   docker compose run --rm api create-admin --username admin   # the first admin
+#   docker compose run --rm -v "$PWD/apps/api/sample-data:/data:ro" api import-csv /data/feedback.csv
+#
+# The image's entrypoint is the `feedback-insights` command, so the subcommand
+# comes straight after the service name.
 
 services:
   mysql:
     image: mysql:9.7@sha256:2649e23cc0ddb47550b1d4159662390e43a2326a190ae40365479ef94bded9c0
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set it in .env}
-      MYSQL_DATABASE: ${MYSQL_DATABASE:?set it in .env}
-      MYSQL_USER: ${MYSQL_USER:?set it in .env}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set it in .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?no .env file? Run cp .env.example .env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:?no .env file? Run cp .env.example .env}
+      MYSQL_USER: ${MYSQL_USER:?no .env file? Run cp .env.example .env}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?no .env file? Run cp .env.example .env}
     command:
       [
         "--character-set-server=utf8mb4",
@@ -69,9 +73,9 @@ services:
     environment:
       DB_HOST: mysql
       DB_PORT: "3306"
-      DB_NAME: ${DB_NAME:?set it in .env}
-      DB_USER: ${DB_USER:?set it in .env}
-      DB_PASSWORD: ${DB_PASSWORD:?set it in .env}
+      DB_NAME: ${DB_NAME:?no .env file? Run cp .env.example .env}
+      DB_USER: ${DB_USER:?no .env file? Run cp .env.example .env}
+      DB_PASSWORD: ${DB_PASSWORD:?no .env file? Run cp .env.example .env}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     read_only: true
     tmpfs:
@@ -89,9 +93,9 @@ services:
     environment:
       DB_HOST: mysql
       DB_PORT: "3306"
-      DB_NAME: ${DB_NAME:?set it in .env}
-      DB_USER: ${DB_USER:?set it in .env}
-      DB_PASSWORD: ${DB_PASSWORD:?set it in .env}
+      DB_NAME: ${DB_NAME:?no .env file? Run cp .env.example .env}
+      DB_USER: ${DB_USER:?no .env file? Run cp .env.example .env}
+      DB_PASSWORD: ${DB_PASSWORD:?no .env file? Run cp .env.example .env}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       # Locally the API is plain http on localhost, where a Secure cookie would
       # never be sent back. Only here; the app's default is true.
@@ -119,9 +123,9 @@ services:
     environment:
       DB_HOST: mysql
       DB_PORT: "3306"
-      DB_NAME: ${DB_NAME:?set it in .env}
-      DB_USER: ${DB_USER:?set it in .env}
-      DB_PASSWORD: ${DB_PASSWORD:?set it in .env}
+      DB_NAME: ${DB_NAME:?no .env file? Run cp .env.example .env}
+      DB_USER: ${DB_USER:?no .env file? Run cp .env.example .env}
+      DB_PASSWORD: ${DB_PASSWORD:?no .env file? Run cp .env.example .env}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       SQS_QUEUE_URL: http://elasticmq:9324/000000000000/feedback
       SQS_DLQ_URL: http://elasticmq:9324/000000000000/feedback-dlq

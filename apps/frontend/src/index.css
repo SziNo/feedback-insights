@@ -36,6 +36,22 @@
   --color-positive-soft: #e6f4ea;
 }
 
+/*
+ * The charts' colours (dashboard). Sentiment is a polarity, so a diverging
+ * pair: red and blue poles (not red and green, which colour-blind readers
+ * confuse) and a gray midpoint for neutral. The two poles pass the dataviz
+ * palette validator (CVD ΔE 23, contrast >= 3:1 on white); the gray is below
+ * 3:1, so every chart has a legend and a table view as well.
+ */
+:root {
+  --chart-negative: #ec4647;
+  --chart-neutral: #a8a8a8;
+  --chart-positive: #257de0;
+  --chart-grid: #e7e7e7;
+  --chart-axis: #c2c2c2;
+  --chart-ink: #666666;
+}
+
 @layer base {
   html {
     @apply bg-canvas text-ink antialiased;

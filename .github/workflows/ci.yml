@@ -76,7 +76,9 @@ jobs:
   frontend:
     name: frontend
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # The whole job takes about a minute. A hang must not hold a runner for
+    # long: in A8a a request loop kept Vitest running until it was killed.
+    timeout-minutes: 5
     permissions:
       contents: read
     defaults:
@@ -100,6 +102,9 @@ jobs:
       - name: Type check
         run: npm run typecheck
       - name: Tests
+        # The tests take seconds; the request limit in src/test/setup.ts ends a
+        # request loop, and this stops anything else that hangs.
+        timeout-minutes: 2
         run: npm test
       - name: Build
         run: npm run build

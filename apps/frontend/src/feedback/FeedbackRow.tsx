@@ -16,9 +16,12 @@ import {
 export function FeedbackRow({
   item,
   listSearch,
+  showMismatch = false,
 }: {
   item: FeedbackItem;
   listSearch: string;
+  /** Put the stars and the sentiment side by side (the mismatch view). */
+  showMismatch?: boolean;
 }) {
   const topicLabel = useTopicLabels();
   return (
@@ -32,6 +35,14 @@ export function FeedbackRow({
         <Stars rating={item.rating} />
         <span className="ml-auto">#{item.id}</span>
       </div>
+      {showMismatch && (
+        <p className="mb-2 flex flex-wrap items-center gap-2 rounded-md bg-warning-soft px-2 py-1 text-xs">
+          <span>Customer:</span>
+          <Stars rating={item.rating} />
+          <span>AI:</span>
+          <SentimentBadge value={item.sentiment} />
+        </p>
+      )}
       <Link
         to={`/feedback/${item.id}`}
         // The list's filters ride along, so "Back to the list" restores them.

@@ -537,3 +537,55 @@ bad_sort` for relevance without a search.
   jsdom and the API path with curl; a look in a real browser is left to Szino.
 - The compose run used a separate project name (`fi-a8a`) and throwaway passwords in a scratch file (no `.env` in the
   repository folder), taken down with its volume afterwards.
+
+## Phase A8b: the dashboard, the mismatch view, the digests, import, reprocessing, users
+
+### Done on its own
+
+- Planned from the A8 plan's second half, which Szino had already approved, plus the four items from Szino's browser
+  run of A8a; branched from `main` after the A8a merge.
+- Designed `GET /api/stats` so that every number is a list total for the same filter, and wrote the test Szino asked
+  for in A8a (the stats against the list's `total`) for ten filters, every tile, every topic and every sentiment.
+- Read the dataviz skill before the chart code and ran its palette validator: a red–blue diverging pair instead of the
+  badges' red–green, a gray midpoint with a table view to make up for its low contrast.
+- Checked the work with seven deliberate mutations (one backend, six frontend); each failed at least one test.
+- Ran the README's "Run it locally" word for word in a scratch copy under its own compose project, then the API path
+  through Vite's proxy with curl.
+
+### Corrected or added by Szino
+
+- **From the browser run:** a missing `.env` must be easy to understand; the README's commands must be the tried ones
+  (`docker compose run --rm api create-admin ...`, the sample import with the volume) in one order; the role in the
+  header must not look like a second name; the test time limits recorded after A8a.
+- **The start:** branch from `main` after merging A8a (PR #10).
+
+### Changed from the approved plan
+
+- **The time limits:** the plan was timeouts and `pool: "forks"`. A probe showed that the hanging loop never yields to
+  the event loop, so no Vitest timeout can fire, and `forks` is already the default. The fix that works is a request
+  limit in the test setup; the timeouts, the pool and the tighter CI limits were added as planned.
+- **The stats' error code** is `range_too_long` (the plan said `bad_bucket`); it covers both too many days and too many
+  weeks.
+- **One `topics` list** in the stats instead of two (top topics, topic × sentiment): the chart needs both from the
+  same rows.
+- **With a topic filter, the stats return only the chosen topics.** Not in the plan; found while fixing the
+  consistency test: a third topic's bar would count items that the list cannot show.
+- **The import's confirmation is the button under the dry run's result, not a dialog:** the dry run is the preview.
+  Reprocessing, disabling, role changes and password resets do use the dialog.
+
+### Unsure or wrong
+
+- **The first consistency test failed because of the test:** merging the filters replaced `sentiment=negative` with
+  the other sentiment. Fixed with a helper that intersects the two filters.
+- **The jsdom `Blob` problem:** Vitest cannot read a jsdom `File` as a fetch body, so the first four import tests
+  failed. Found with a probe; the test setup hands over the bytes, and the app still sends the `File` (streamed by the
+  browser).
+- **`console.log` output did not show** in the Vitest run, so the probes reported through a failing assertion.
+- **A careless test fixture** (a `Digest` with a made-up field and a cast) was rewritten before the run.
+- **The compose message's first version broke the YAML:** "Run: cp ..." has a colon and a space, which ends a plain
+  YAML value. The message now has no colon.
+- **The walkthrough built the image under the shared tag `feedback-insights-api:local`.** Szino's running containers
+  keep their old image, but a later `docker compose up` without `--build` would start this branch's image. The scratch
+  project (`fi-walk`) was removed with its volume; Szino's own stack and `.env` were not touched.
+- **No browser click-through:** no browser tool was available in this session; the pages were checked in jsdom and the
+  API path with curl. A look in a real browser is left to Szino, as in A8a.

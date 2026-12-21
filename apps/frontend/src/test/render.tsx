@@ -19,3 +19,9 @@ export function renderApp(path: string) {
   );
   return { user, router, queryClient };
 }
+
+/** The value, or a clear test failure when it is missing (instead of `!`). */
+export function required<T>(value: T | null | undefined, what = "element"): T {
+  if (value === null || value === undefined) throw new Error(`No ${what}`);
+  return value;
+}

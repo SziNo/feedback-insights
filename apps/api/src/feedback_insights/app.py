@@ -8,7 +8,16 @@ from fastapi import APIRouter, FastAPI
 from feedback_insights.db import create_db_engine
 from feedback_insights.errors import install_error_handlers
 from feedback_insights.middleware import RequestMiddleware
-from feedback_insights.routes import auth, digests, feedback, health, imports, reprocess, users
+from feedback_insights.routes import (
+    auth,
+    digests,
+    feedback,
+    health,
+    imports,
+    reprocess,
+    stats,
+    users,
+)
 from feedback_insights.settings import Settings
 
 # Everything the frontend calls lives under /api: CloudFront sends /api/* to the
@@ -21,6 +30,7 @@ api_router.include_router(feedback.router)
 api_router.include_router(feedback.lists_router)
 api_router.include_router(reprocess.router)
 api_router.include_router(digests.router)
+api_router.include_router(stats.router)
 
 
 def create_app(settings: Settings) -> FastAPI:

@@ -4,7 +4,7 @@
  * into filters (checking every value: a URL is user input) and the filters
  * into the URL and into the API's query.
  */
-import { toQuery } from "../api/client";
+import { toQuery, type QueryValue } from "../api/client";
 import type {
   Channel,
   Sentiment,
@@ -139,12 +139,15 @@ export function filtersToParams(f: FeedbackFilters): URLSearchParams {
 }
 
 /**
- * The API's query for these filters. A day picked in the filter is a UTC day,
- * as the digest and the dashboard count them; the API's `to` is exclusive, so
- * the day after the last one is sent.
+ * The filter part of the API's query, shared by the list, the export and the
+ * dashboard's numbers. A day picked in the filter is a UTC day, as the digest
+ * and the dashboard count them; the API's `to` is exclusive, so the day after
+ * the last one is sent.
  */
-export function apiQuery(f: FeedbackFilters, paging = true): string {
-  return toQuery({
+export function apiFilterValues(
+  f: FeedbackFilters,
+): Record<string, QueryValue | readonly QueryValue[]> {
+  return {
     from: f.from ? `${f.from}T00:00:00Z` : null,
     to: f.to ? `${nextDay(f.to)}T00:00:00Z` : null,
     channel: f.channel,
@@ -156,10 +159,36 @@ export function apiQuery(f: FeedbackFilters, paging = true): string {
     humanReviewed: f.humanReviewed,
     mismatch: f.mismatch || null,
     q: f.q.trim(),
+  };
+}
+
+/** The list's API query for these filters, with the order and the page. */
+export function apiQuery(f: FeedbackFilters, paging = true): string {
+  return toQuery({
+    ...apiFilterValues(f),
     sort: f.sort,
     page: paging ? f.page : null,
     pageSize: paging ? PAGE_SIZE : null,
   });
+}
+
+/**
+ * A link to the list showing these filters with a few more set: what the
+ * dashboard links to, so the list's total is the number that was clicked.
+ */
+export function listHref(
+  f: FeedbackFilters,
+  patch: Partial<FeedbackFilters> = {},
+  path = "/feedback",
+): string {
+  const params = filtersToParams({
+    ...f,
+    sort: DEFAULT_SORT,
+    page: 1,
+    ...patch,
+  });
+  const query = params.toString();
+  return query ? `${path}?${query}` : path;
 }
 
 /** How many filters are set (paging, order and search not counted). */

@@ -4,6 +4,7 @@ import type {
   FeedbackItem,
   FeedbackPage,
   SessionOut,
+  Stats,
   Topic,
   User,
 } from "../api/types";
@@ -140,4 +141,63 @@ export function apiError(
     { error: { code, message, requestId: "req-t" } },
     { status, headers },
   );
+}
+
+export function stats(overrides: Partial<Stats> = {}): Stats {
+  return {
+    kpis: {
+      total: 120,
+      tagged: 100,
+      negative: 40,
+      highUrgency: 12,
+      mismatch: 7,
+      humanReviewed: 5,
+    },
+    bucket: "day",
+    sentimentOverTime: [
+      {
+        start: "2026-11-23",
+        positive: 10,
+        neutral: 5,
+        negative: 20,
+        untagged: 2,
+      },
+      {
+        start: "2026-11-24",
+        positive: 0,
+        neutral: 3,
+        negative: 0,
+        untagged: 0,
+      },
+    ],
+    topics: [
+      {
+        code: "delivery",
+        label: "Delivery",
+        count: 30,
+        positive: 5,
+        neutral: 5,
+        negative: 20,
+      },
+      {
+        code: "price",
+        label: "Price",
+        count: 8,
+        positive: 0,
+        neutral: 2,
+        negative: 6,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+/** What the dashboard reads besides the session: its numbers, the urgent
+ * items and the latest digest (none). */
+export function dashboard(numbers: Stats = stats()) {
+  return [
+    http.get("/api/stats", () => HttpResponse.json(numbers)),
+    http.get("/api/feedback", () => HttpResponse.json(page([]))),
+    http.get("/api/digests", () => HttpResponse.json([])),
+  ];
 }

@@ -22,5 +22,15 @@ export default defineConfig({
     setupFiles: ["./src/test/setup.ts"],
     // Each test file starts with fresh mocks: no request handler leaks over.
     restoreMocks: true,
+    // Written out, not left to defaults that a Vitest upgrade may change.
+    // Every test here finishes in well under a second.
+    testTimeout: 5_000,
+    hookTimeout: 5_000,
+    teardownTimeout: 5_000,
+    // Vitest 5's default: each test file in a child process, which the main
+    // process can kill at the end. It did not stop A8a's hang alone (the
+    // loop never yielded, so no timeout fired); the request limit in
+    // src/test/setup.ts does, and the CI step's own time limit is the last stop.
+    pool: "forks",
   },
 });

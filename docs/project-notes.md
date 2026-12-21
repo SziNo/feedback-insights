@@ -13876,3 +13876,3852 @@ frontend:
         npm run gen:api
         git diff --exit-code -- src/api/schema.ts
 ```
+
+## Phase A8b: the dashboard, the mismatch view, the digests, import, reprocessing, users
+
+The second half of the frontend: a new `GET /api/stats` for the dashboard, the dashboard itself, the mismatch view, the
+digests, and the three admin pages. Szino's browser run of A8a added four smaller items, done first: the `.env` and
+the README's commands, the role in the header, and the test time limits.
+
+### What was built
+
+- **`GET /api/stats`** (analysts and admins): the key numbers, sentiment per day or week, and the topics with their
+  sentiment, for any filter the list takes.
+- **Seven pages:** the dashboard at `/` (lazy-loaded with Recharts), `/mismatch`, `/digests` and `/digests/:week`, and
+  for admins `/imports`, `/reprocess` and `/users`, behind a new `RequireAdmin` guard; the admin menu is hidden from
+  analysts.
+- **`ui/ConfirmDialog.tsx`** (a native `<dialog>`) and **`ui/RoleBadge.tsx`**.
+- **The browser run's fixes:** compose says what to do without `.env`; the README's "Run it locally" is one tried order
+  with the exact commands; the header shows "Signed in as **name**" and the role as a separate badge.
+- **Test time limits:** explicit Vitest timeouts, a request limit per test that turns a request loop into a failure,
+  and tighter CI limits (job 5 minutes, test step 2).
+
+### Why: the decisions
+
+**From the browser run (Szino)**
+
+- **Without `.env`, compose names the fix.** Every `${VAR:?...}` now says
+  `no .env file? Run cp .env.example .env`, and the README says so too. **Rejected:** `env_file` with
+  `required: false`, or defaults in the compose file: compose would then start silently with example passwords.
+- **The README's commands are the tried ones,** in one order: `cp .env.example .env`, `docker compose up --build -d`,
+  `docker compose run --rm api create-admin --username admin`, the sample import with
+  `-v "$PWD/apps/api/sample-data:/data:ro"` (the sample data is not in the image), then `npm ci && npm run dev`. The
+  image's entrypoint is the `feedback-insights` command, so the subcommand comes straight after the service name; the
+  README says this, because `... api feedback-insights create-admin` was the first guess. The commands use the `api`
+  service, not `migrate` as before: the same image, but `api` is the name a reader expects.
+- **The role is a badge of another shape,** capitals in a square badge with its own colour, and the name follows
+  "Signed in as". "admin admin" (a user called admin with the role admin) read as one name twice.
+
+**The test time limits**
+
+The A8a log recorded a mutation (the CSRF retry as a `while` loop) that hung Vitest until it was killed. The plan was
+explicit `testTimeout`, `hookTimeout`, `teardownTimeout` and `pool: "forks"`. Trying it showed why that cannot be
+enough:
+
+- **The loop never yields.** MSW answers a request within the same turn of the event loop, so a request loop runs on
+  microtasks only, and no timer can fire: a `setInterval` of one second in the setup printed nothing in 25 seconds.
+  Vitest's timeouts are timers, so none of them can stop it. `pool: "forks"` is already Vitest 5's default.
+- **So the test setup counts the requests.** After MSW has patched `fetch`, `src/test/setup.ts` wraps it: past 100
+  requests in one test, `fetch` rejects with "a request loop?". The loop then ends with an error, and the test fails.
+  The limit is far above any test (measured: the busiest test sends 8 requests; with a limit of 7 one test fails);
+  `guard.test.ts` proves the limit works and is reset per test. **Rejected:** a smaller limit per URL (more code for no
+  real gain); a hard kill from a watchdog (it cannot run in the blocked worker).
+- **The timeouts and the pool are still written out,** so a Vitest upgrade cannot change them silently, and the CI
+  limits are the last stop for any other hang: the `frontend` job 10 → 5 minutes, the test step 2 minutes.
+- **The proof:** the same mutation, before and after (results below).
+
+**The stats endpoint**
+
+- **The list's filter, unchanged.** `GET /api/stats` takes `Filter`, the list's own dependency, and builds its queries
+  on `build_conditions`, the list's own conditions. So any list filter narrows the dashboard (and is validated the
+  same way), and the two cannot drift.
+- **Every number is a list total.** Each key number is the list's count with one condition added: `tagged` is
+  `status=done`, `negative` is `sentiment=negative`, and so on. A click opens the list with that filter, and the list
+  shows the number that was clicked. A backend test checks this for ten filters (none, channels, a product, a date
+  range, a sentiment, topics, `humanReviewed`, `mismatch`, a search, and a search with two more filters): the total,
+  every tile, every topic and every sentiment summed over the points. **Rejected:** counting from the digests (no
+  filters, weeks only, empty before the `digest` command runs; Szino's decision in A8a).
+- **Found while testing it:** with a topic filter (delivery or battery), a bar for a third topic would count items the
+  list cannot show, because the list's topics are "any of". So with a topic filter only the chosen topics come back,
+  and every bar stays openable. A test covers it.
+- **Days and weeks are UTC, weeks start on Monday,** as in the digest and the list's day filter. `bucket=auto` gives
+  days up to 90 days and weeks beyond (daily bars get too thin). Empty days or weeks are zeros, so the axis is even.
+  The range is the filter's `from`/`to`, or else the first and last matching item.
+- **One answer stays small:** daily points over 366 days or weekly points over 520 weeks are refused with
+  `422 range_too_long`. The plan named the code `bad_bucket`; `range_too_long` says what is wrong for both cases.
+- **One `topics` list,** each topic with its count and its sentiment split, instead of the plan's two lists (top
+  topics, and topic × sentiment): the chart needs both from the same rows.
+- **Three grouped queries,** nothing counted row by row in Python: the key numbers and the range in one query, the
+  points grouped by day (or by `SUBDATE(DATE(received_at), WEEKDAY(received_at))` for weeks) and sentiment, and the
+  topics grouped by topic and sentiment.
+
+**The dashboard**
+
+- **Form and colours from the dataviz method** (the skill was read before the chart code): the key numbers are tiles,
+  not a chart; sentiment over time is stacked columns (a part-to-whole over time); the topics are ranked horizontal
+  stacked bars (long names fit on the left, bars on one baseline compare better than a pie).
+- **Sentiment is a polarity, so a diverging pair:** red `#ec4647` for negative, blue `#257de0` for positive, gray for
+  neutral. Red and green (the badges' colours) would be a pair that colour-blind readers confuse. The validator script
+  passed the two poles (colour-blind ΔE 23, contrast at least 3:1 on white). The gray is below 3:1, which the method
+  allows only with a legend and a table view, and both are there. The app has no dark mode, so no dark palette was
+  chosen.
+- **Every chart has a table view** (`<details>`, "Show the numbers as a table") with every number as a link to its
+  items. The SVG picture is `aria-hidden`: keyboard and screen-reader users get the table, which holds the same
+  numbers. A click on a bar does the same as its link.
+- **A week bar at the edge of the range** opens only the days inside the filter, so its link shows the number the bar
+  shows (`bucketDays`, unit-tested).
+- **Filters in one row above everything they scope:** a range (all time, last 30/90 days, last 12 months), from/to
+  days, a channel and a product, in the URL like the list's. The urgent items follow the filters. The digest card
+  says that the filters do not apply to it.
+- **While new numbers load, the old charts stay** at reduced opacity (`keepPreviousData`), with no layout jump.
+- **Lazy route:** the dashboard and Recharts are one chunk, loaded on the first visit to `/`.
+- **Recharts 3.11.3 (with its peer `react-is`),** as the brief and the plan said. It brings Redux Toolkit and Immer,
+  about 440 kB raw in the dashboard's chunk. **Rejected:** hand-drawn SVG charts (lighter, but more code to write and
+  test). With the lazy route, the other pages do not load it.
+
+**The other pages**
+
+- **`/mismatch` is the list with one filter fixed,** not a new page: the same filters, search, paging and export. The
+  address does not repeat `mismatch=true`, and the checkbox is not offered. Each row puts the customer's stars next to
+  the AI's sentiment.
+- **The digest's numbers are read defensively.** The API sends them as a free-form object, so OpenAPI has no shape for
+  them; `digestData.ts` reads each field with a type check and leaves out what is missing or odd. The text is
+  rendered as text (a test sends `<img onerror>` and finds no image).
+- **The import sends the chosen `File` as the body** (`text/csv`), so the browser streams it from disk. The dry run
+  comes first and writes nothing; the button under its result sends the same file for real. The dry run is the
+  preview, so no second question is asked. A file over 10 MiB is refused before sending (the server checks again,
+  and its message is shown if its limit differs). A job's row errors are read only when they are opened.
+- **Reprocessing asks twice:** the count and the cost estimate first (`confirm: false`), then a `<dialog>` before
+  `confirm: true`. The server counts again on the real run. More items than the limit cannot be confirmed. The
+  dialog says that a person's corrections are never touched.
+- **Users:** the server's messages (the password policy, a conflict) are shown as they are. Demoting or disabling
+  oneself is not offered, because the server refuses it. Disabling, role changes and password resets go through the
+  dialog.
+- **`<dialog>` with `showModal()`:** the browser traps the focus, makes the page behind it inert and closes it on Esc.
+  jsdom has no `showModal`, so the test setup adds a minimal one (the `open` attribute and the `close` event).
+
+**Tests**
+
+- **A jsdom `Blob` cannot be a fetch body under Vitest** ("Vitest cannot read the bytes of a jsdom Blob"), which a
+  browser can do. The test setup's `fetch` wrapper hands over the bytes instead. The app still sends the `File`.
+- **The charts' SVG is not tested in jsdom** (no layout, so Recharts draws nothing there). The tests check the table
+  view's links, the tiles, and the queries sent; the bars' click handler uses the same `listHref` as the links.
+
+### How it works
+
+```text
+/?channel=chat ──parseFilters──▶ filters ──apiFilterValues──▶ GET /api/stats?channel=chat
+                                                │                 └─ Filter (list's dependency)
+                                                │                    └─ build_conditions (list's SQL)
+                                                └──listHref(f, {sentiment:["negative"]})──▶ /feedback?channel=chat&sentiment=negative
+                                                                                             (list total == the tile)
+
+import:    choose file ─▶ POST /api/imports?dryRun=true (File as text/csv) ─▶ report ─▶ POST /api/imports ─▶ job
+reprocess: POST /api/reprocess {confirm:false} ─▶ count + cost ─▶ <dialog> ─▶ {confirm:true} ─▶ items back to "new"
+```
+
+```ts
+// src/test/setup.ts: a request loop ends as a failure, not a hang
+globalThis.fetch = (input, init) => {
+  requests += 1;
+  if (requests > MAX_REQUESTS_PER_TEST) {
+    return Promise.reject(new Error("More than 100 requests in one test: a request loop?"));
+  }
+  ...
+};
+```
+
+### Results
+
+- **The loop mutation, before and after** (the CSRF retry in `client.ts` turned into a `while` loop):
+  - before (A8a's setup): `timeout 120 npx vitest run src/api/client.test.ts` was killed after about 2 minutes
+    (exit code 124) with no test output at all;
+  - after: exit 1 in about 1 second, "More than 100 requests in one test: a request loop?" in the failing test; the
+    whole suite with the mutation ends in 3 seconds (1 failed, 54 passed at that point).
+- **Frontend tests:** 104 in 15 files, about 3 seconds (55 in A8a). New: the dashboard 11, the digests 8, the layout 7
+  (the header, the menus, the admin gate), users 7, imports 6 (one with the keyboard), reprocessing 4, the mismatch
+  view 4, the request limit 2. Changed: the forced password change now lands on the dashboard.
+- **Backend tests:** 525 (503 in A8a; 22 new in `test_stats.py`), about 68 seconds against MySQL 9.7 and ElasticMQ.
+- **Mutations:** each broke at least one test. Backend: the stats ignoring the search (2 failed). Frontend: the
+  reprocessing without the dialog (3), the admin menu shown to an analyst (1), the import without the dry run (2), the
+  "Negative" tile opening the unfiltered list (1), a week bar not cut to the filter (1), the dialog never opened (7).
+- **Build:** main JavaScript 412 kB (127 kB gzip; A8a 379/119), the dashboard's chunk with Recharts 442 kB
+  (125 kB gzip), CSS 22 kB (5.1 kB gzip); built in about 0.35 seconds.
+- **Checks:** ESLint and Prettier clean; `tsc` clean; generating the types again changes nothing. Backend: ruff, ruff
+  format and mypy (strict, 110 files) clean. actionlint clean; zizmor clean (locally `--offline`). Prettier clean.
+  Image 340 MB (unchanged); the smoke test passed.
+- **The README walkthrough, word for word,** in a scratch copy of the working tree (so `cp .env.example .env` did not
+  touch the real `.env`), under its own compose project. The ports were moved by a `COMPOSE_FILE` override, because
+  Szino's stack held the usual ones, so the commands stayed the same:
+  - without `.env`: exit 1 with `... is missing a value: no .env file? Run cp .env.example .env`;
+  - `cp`, `up --build -d`, `readyz`, `create-admin` (the password typed on stdin), the sample import (4,000 new): every
+    exit code 0; `npm ci && npm run dev` served the page (the copy's Vite proxy pointed at the moved port, the only
+    change);
+  - through Vite's proxy, `/api/stats` against the list's `total` and `sentiment=negative` total: no filter 4,000 and
+    2,063 on both; `channel=chat` 548/278; June 222/120 (30 daily points); `q=battery` 408/228; `mismatch=true` 73/57;
+  - an import dry run (200, two invalid rows with their reasons), then the real import (201); a reprocessing dry run
+    (73 items, $0 with the fake provider), then the real one (73); a new analyst got 403 `password_change_required`
+    until the password change, then 200 on the stats and 403 on users, imports and reprocessing; the `digest` command
+    wrote the weeks and `/api/digests` returned them.
+  - **Not done:** a click-through in a real browser, since no browser tool was available in this session. The pages
+    were checked by the tests (jsdom) and the API path by curl.
+
+### The code, with its comments
+
+The tests are not copied here; they are in `apps/api/tests/test_stats.py`, `apps/frontend/src/**/*.test.ts(x)` and
+`src/test/`, and each test's name says what it proves. **Generated files are not shown** (Szino's rule):
+`apps/api/openapi.json` (`uv run python -m feedback_insights.openapi_doc`), `apps/frontend/src/api/schema.ts`
+(`npm run gen:api`) and `apps/frontend/package-lock.json` (`npm install`). Small changes that only pass a flag on
+(`feedback/FilterPanel.tsx`: `fixedMismatch` hides the checkbox; `feedback/FeedbackRow.tsx`: `showMismatch` adds the
+stars-and-sentiment line; `api/types.ts`: short names for the new shapes; `test/fixtures.ts`, `test/render.tsx`) are in
+the repository only.
+
+`docker-compose.yml`, its head and the new message (no colon after "Run": a colon and a space would end the YAML value):
+
+```yaml
+# Local development. It grows phase by phase: the gateway and the frontend come
+# in A9. The tried order is in the README ("Run it locally"):
+#
+#   cp .env.example .env    # then change the passwords; without it compose stops
+#                           # with "no .env file? Run cp .env.example .env"
+#   docker compose up --build -d   # migrate runs once, then the api and the worker start
+#   curl localhost:8080/readyz     # the api
+#   curl localhost:8081/healthz    # the worker
+#   docker compose run --rm api create-admin --username admin   # the first admin
+#   docker compose run --rm -v "$PWD/apps/api/sample-data:/data:ro" api import-csv /data/feedback.csv
+#
+# The image's entrypoint is the `feedback-insights` command, so the subcommand
+# comes straight after the service name.
+
+services:
+  mysql:
+    image: mysql:9.7@sha256:...
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?no .env file? Run cp .env.example .env}
+      # ... every required variable says the same
+```
+
+`.github/workflows/ci.yml`, the `frontend` job:
+
+```yaml
+
+```
+
+`apps/frontend/src/index.css`, the chart colours:
+
+```css
+/*
+ * The charts' colours (dashboard). Sentiment is a polarity, so a diverging
+ * pair: red and blue poles (not red and green, which colour-blind readers
+ * confuse) and a gray midpoint for neutral. The two poles pass the dataviz
+ * palette validator (CVD ΔE 23, contrast >= 3:1 on white); the gray is below
+ * 3:1, so every chart has a legend and a table view as well.
+ */
+:root {
+  --chart-negative: #ec4647;
+  --chart-neutral: #a8a8a8;
+  --chart-positive: #257de0;
+  --chart-grid: #e7e7e7;
+  --chart-axis: #c2c2c2;
+  --chart-ink: #666666;
+}
+```
+
+`apps/api/src/feedback_insights/feedback/stats.py`:
+
+```python
+"""The dashboard's numbers, for any filter the list takes.
+
+Every number is a count of the items the list would show for the same filter
+(`build_conditions`), with one more condition: the "negative" tile counts what
+the list shows with `sentiment=negative` added, and so on. A click on a tile or
+a bar can then open the list, and the list's total is the number that was
+clicked. Days and weeks are UTC; a week starts on Monday, as in the digest.
+"""
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from enum import StrEnum
+
+from sqlalchemy import ColumnElement, case, func, select, true
+from sqlalchemy.orm import Session
+
+from feedback_insights.feedback.query import FeedbackFilter, build_conditions, mismatch_condition
+from feedback_insights.models import Feedback, FeedbackTopic, Topic
+from feedback_insights.vocabulary import Sentiment, Status, TopicCode, Urgency
+
+
+class Bucket(StrEnum):
+    AUTO = "auto"
+    DAY = "day"
+    WEEK = "week"
+
+
+# Longer than about a quarter, daily bars get too thin to read: weeks then.
+AUTO_WEEKS_AFTER_DAYS = 90
+# One answer never carries thousands of points.
+MAX_DAYS = 366
+MAX_WEEKS = 520
+
+
+class RangeTooLongError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Kpis:
+    total: int
+    tagged: int
+    negative: int
+    high_urgency: int
+    mismatch: int
+    human_reviewed: int
+
+
+@dataclass(frozen=True)
+class SentimentPoint:
+    start: date
+    positive: int
+    neutral: int
+    negative: int
+    # Not tagged (yet): the bars still add up to every item of the day or week.
+    untagged: int
+
+
+@dataclass(frozen=True)
+class TopicCount:
+    code: TopicCode
+    label: str
+    count: int
+    positive: int
+    neutral: int
+    negative: int
+
+
+@dataclass(frozen=True)
+class Stats:
+    kpis: Kpis
+    bucket: Bucket
+    sentiment_over_time: list[SentimentPoint]
+    topics: list[TopicCount]
+
+
+def _count_if(condition: ColumnElement[bool]) -> ColumnElement[int]:
+    return func.coalesce(func.sum(case((condition, 1), else_=0)), 0)
+
+
+def _first_day(f: FeedbackFilter, earliest: datetime | None) -> date | None:
+    if f.received_from is not None:
+        return f.received_from.date()
+    return earliest.date() if earliest is not None else None
+
+
+def _last_day(f: FeedbackFilter, latest: datetime | None) -> date | None:
+    if f.received_to is not None:
+        # `to` is exclusive: midnight belongs to the day before.
+        return (f.received_to - timedelta(microseconds=1)).date()
+    return latest.date() if latest is not None else None
+
+
+def choose_bucket(requested: Bucket, first: date, last: date) -> Bucket:
+    """Raises RangeTooLongError when the range has too many points."""
+    days = (last - first).days + 1
+    bucket = requested
+    if bucket is Bucket.AUTO:
+        bucket = Bucket.WEEK if days > AUTO_WEEKS_AFTER_DAYS else Bucket.DAY
+    if bucket is Bucket.DAY and days > MAX_DAYS:
+        raise RangeTooLongError(
+            f"Daily points cover at most {MAX_DAYS} days. Choose weeks or a shorter range."
+        )
+    if bucket is Bucket.WEEK and days > MAX_WEEKS * 7:
+        raise RangeTooLongError(f"Weekly points cover at most {MAX_WEEKS} weeks.")
+    return bucket
+
+
+def _monday(day: date) -> date:
+    return day - timedelta(days=day.weekday())
+
+
+def _starts(bucket: Bucket, first: date, last: date) -> list[date]:
+    step = timedelta(days=7 if bucket is Bucket.WEEK else 1)
+    day = _monday(first) if bucket is Bucket.WEEK else first
+    starts = []
+    while day <= last:
+        starts.append(day)
+        day += step
+    return starts
+
+
+def compute(db: Session, f: FeedbackFilter, requested: Bucket = Bucket.AUTO) -> Stats:
+    """Three grouped queries; nothing is counted row by row in Python.
+    Raises RangeTooLongError."""
+    where = build_conditions(f)
+
+    row = db.execute(
+        select(
+            func.count(),
+            _count_if(Feedback.status == Status.DONE),
+            _count_if(Feedback.sentiment == Sentiment.NEGATIVE),
+            _count_if(Feedback.urgency == Urgency.HIGH),
+            _count_if(mismatch_condition()),
+            _count_if(Feedback.human_reviewed.is_(True)),
+            func.min(Feedback.received_at),
+            func.max(Feedback.received_at),
+        )
+        .select_from(Feedback)
+        .where(*where)
+    ).one()
+    kpis = Kpis(*(int(v) for v in row[:6]))
+    earliest, latest = row[6], row[7]
+
+    first = _first_day(f, earliest) or _last_day(f, latest)
+    last = _last_day(f, latest) or first
+    if first is None or last is None or last < first:
+        bucket = Bucket.WEEK if requested is Bucket.WEEK else Bucket.DAY
+        points: list[SentimentPoint] = []
+    else:
+        bucket = choose_bucket(requested, first, last)
+        day = func.date(Feedback.received_at)
+        # WEEKDAY() is 0 on Monday: going back that many days gives the Monday.
+        start = (
+            func.subdate(day, func.weekday(Feedback.received_at)) if bucket is Bucket.WEEK else day
+        )
+        counts: dict[tuple[date, Sentiment | None], int] = {}
+        for bucket_start, sentiment, count in db.execute(
+            select(start, Feedback.sentiment, func.count())
+            .where(*where)
+            .group_by(start, Feedback.sentiment)
+        ):
+            counts[_as_date(bucket_start), sentiment] = int(count)
+        points = [
+            SentimentPoint(
+                start=s,
+                positive=counts.get((s, Sentiment.POSITIVE), 0),
+                neutral=counts.get((s, Sentiment.NEUTRAL), 0),
+                negative=counts.get((s, Sentiment.NEGATIVE), 0),
+                untagged=counts.get((s, None), 0),
+            )
+            for s in _starts(bucket, first, last)
+        ]
+
+    by_topic: dict[str, dict[Sentiment | None, int]] = defaultdict(dict)
+    labels: dict[str, str] = {}
+    for code, label, sentiment, count in db.execute(
+        select(Topic.code, Topic.label, Feedback.sentiment, func.count())
+        .select_from(Feedback)
+        .join(FeedbackTopic, FeedbackTopic.feedback_id == Feedback.id)
+        .join(Topic, Topic.id == FeedbackTopic.topic_id)
+        .where(*where)
+        # With a topic filter, only the chosen topics: a bar for another topic
+        # would count items the list cannot show (its topics are "any of").
+        .where(Topic.code.in_([t.value for t in f.topics]) if f.topics else true())
+        .group_by(Topic.code, Topic.label, Feedback.sentiment)
+    ):
+        by_topic[code][sentiment] = int(count)
+        labels[code] = label
+    topics = sorted(
+        (
+            TopicCount(
+                code=TopicCode(code),
+                label=labels[code],
+                count=sum(values.values()),
+                positive=values.get(Sentiment.POSITIVE, 0),
+                neutral=values.get(Sentiment.NEUTRAL, 0),
+                negative=values.get(Sentiment.NEGATIVE, 0),
+            )
+            for code, values in by_topic.items()
+        ),
+        # The most mentioned first; equal counts in a fixed order, so the
+        # dashboard does not reshuffle between two loads.
+        key=lambda t: (-t.count, t.code),
+    )
+    return Stats(kpis=kpis, bucket=bucket, sentiment_over_time=points, topics=topics)
+
+
+def _as_date(value: date | datetime | str) -> date:
+    # PyMySQL gives DATE() a date, but SUBDATE() on a DATE may come back as a
+    # string, depending on how MySQL types the expression.
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(value)
+```
+
+`apps/api/src/feedback_insights/routes/stats.py`:
+
+```python
+"""The dashboard's numbers, for analysts and admins.
+
+It takes the list's filter parameters through the list's own dependency, so any
+list filter narrows the dashboard too, and the two can never disagree.
+"""
+
+from datetime import date
+from typing import Annotated
+
+from fastapi import APIRouter, Query
+
+from feedback_insights.api_models import ApiModel
+from feedback_insights.auth.deps import CurrentUser, Db
+from feedback_insights.errors import ApiError
+from feedback_insights.feedback.stats import Bucket, RangeTooLongError, compute
+from feedback_insights.routes.feedback import Filter
+from feedback_insights.vocabulary import TopicCode
+
+router = APIRouter(prefix="/stats", tags=["stats"])
+
+
+class KpisOut(ApiModel):
+    total: int
+    tagged: int
+    negative: int
+    high_urgency: int
+    mismatch: int
+    human_reviewed: int
+
+
+class SentimentPointOut(ApiModel):
+    start: date
+    positive: int
+    neutral: int
+    negative: int
+    untagged: int
+
+
+class TopicCountOut(ApiModel):
+    code: TopicCode
+    label: str
+    count: int
+    positive: int
+    neutral: int
+    negative: int
+
+
+class StatsOut(ApiModel):
+    kpis: KpisOut
+    # The bucket used: "auto" in the request becomes "day" or "week" here.
+    bucket: Bucket
+    sentiment_over_time: list[SentimentPointOut]
+    # Every topic with at least one item, the most mentioned first.
+    topics: list[TopicCountOut]
+
+
+@router.get("")
+def get_stats(
+    user: CurrentUser,
+    db: Db,
+    f: Filter,
+    bucket: Annotated[Bucket, Query(description="day, week, or auto (weeks past 90 days)")] = (
+        Bucket.AUTO
+    ),
+) -> StatsOut:
+    try:
+        stats = compute(db, f, bucket)
+    except RangeTooLongError as exc:
+        raise ApiError(422, "range_too_long", str(exc)) from None
+    return StatsOut.model_validate(stats)
+```
+
+`apps/api/src/feedback_insights/app.py`:
+
+```python
+"""The FastAPI application."""
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import APIRouter, FastAPI
+
+from feedback_insights.db import create_db_engine
+from feedback_insights.errors import install_error_handlers
+from feedback_insights.middleware import RequestMiddleware
+from feedback_insights.routes import (
+    auth,
+    digests,
+    feedback,
+    health,
+    imports,
+    reprocess,
+    stats,
+    users,
+)
+from feedback_insights.settings import Settings
+
+# Everything the frontend calls lives under /api: CloudFront sends /api/* to the
+# backend and everything else to the static frontend.
+api_router = APIRouter(prefix="/api")
+api_router.include_router(auth.router)
+api_router.include_router(users.router)
+api_router.include_router(imports.router)
+api_router.include_router(feedback.router)
+api_router.include_router(feedback.lists_router)
+api_router.include_router(reprocess.router)
+api_router.include_router(digests.router)
+api_router.include_router(stats.router)
+
+
+def create_app(settings: Settings) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # The engine connects lazily: the app starts even while the database is
+        # down, and /readyz reports it, instead of a crash loop.
+        app.state.engine = create_db_engine(settings)
+        try:
+            yield
+        finally:
+            app.state.engine.dispose()
+
+    app = FastAPI(
+        title="Feedback Insights API",
+        lifespan=lifespan,
+        # The API docs stay under /api too, so they work through CloudFront.
+        docs_url="/api/docs",
+        openapi_url="/api/openapi.json",
+        redoc_url=None,
+    )
+    app.state.settings = settings
+    app.include_router(health.router)
+    app.include_router(api_router)
+    install_error_handlers(app)
+    app.add_middleware(
+        RequestMiddleware,
+        routes=app.router.routes,
+        trusted_proxies=settings.trusted_proxy_cidrs,
+    )
+    return app
+```
+
+`apps/frontend/vite.config.ts`:
+
+```ts
+/// <reference types="vitest/config" />
+import tailwindcss from "@tailwindcss/vite";
+import react from "@vitejs/plugin-react";
+import { defineConfig } from "vite";
+
+export default defineConfig({
+  plugins: [react(), tailwindcss()],
+  server: {
+    // The browser talks to one origin, as it will through the gateway (A9) and
+    // CloudFront later: the session cookie (path /api, SameSite=Lax) and the
+    // relative /api paths then work unchanged. The api runs in compose.
+    proxy: {
+      "/api": "http://127.0.0.1:8080",
+    },
+  },
+  build: {
+    // Source maps help a reviewer read a stack trace; the code is public anyway.
+    sourcemap: true,
+  },
+  test: {
+    environment: "jsdom",
+    setupFiles: ["./src/test/setup.ts"],
+    // Each test file starts with fresh mocks: no request handler leaks over.
+    restoreMocks: true,
+    // Written out, not left to defaults that a Vitest upgrade may change.
+    // Every test here finishes in well under a second.
+    testTimeout: 5_000,
+    hookTimeout: 5_000,
+    teardownTimeout: 5_000,
+    // Vitest 5's default: each test file in a child process, which the main
+    // process can kill at the end. It did not stop A8a's hang alone (the
+    // loop never yielded, so no timeout fired); the request limit in
+    // src/test/setup.ts does, and the CI step's own time limit is the last stop.
+    pool: "forks",
+  },
+});
+```
+
+`apps/frontend/src/test/limits.ts`:
+
+```ts
+/**
+ * More requests than any test needs. A loop in the code under test (a retry
+ * that never stops, say) passes this limit within milliseconds.
+ */
+export const MAX_REQUESTS_PER_TEST = 100;
+```
+
+`apps/frontend/src/test/setup.ts`:
+
+```ts
+import "@testing-library/jest-dom/vitest";
+import { cleanup } from "@testing-library/react";
+import { afterAll, afterEach, beforeAll, beforeEach } from "vitest";
+import { configureClient, setCsrfToken } from "../api/client";
+import { MAX_REQUESTS_PER_TEST } from "./limits";
+import { server } from "./server";
+
+let requests = 0;
+
+// jsdom has no <dialog> methods. These do the part the tests rely on: the
+// open attribute and the close event (focus trapping is the browser's job).
+if (typeof HTMLDialogElement.prototype.showModal !== "function") {
+  HTMLDialogElement.prototype.showModal = function showModal() {
+    this.setAttribute("open", "");
+  };
+  HTMLDialogElement.prototype.close = function close() {
+    this.removeAttribute("open");
+    this.dispatchEvent(new Event("close"));
+  };
+}
+
+// An unmocked request is a test bug: fail loudly instead of reaching a network.
+beforeAll(() => {
+  server.listen({ onUnhandledFrame: "error" });
+  // MSW answers within the same turn of the event loop, so a request loop
+  // never lets a timer run, and Vitest's testTimeout cannot fire: in A8a such a
+  // loop hung the run until it was killed. Counting the requests here, after
+  // MSW has patched fetch, ends the loop with an error and the test fails.
+  const mockedFetch = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    requests += 1;
+    if (requests > MAX_REQUESTS_PER_TEST) {
+      return Promise.reject(
+        new Error(
+          `More than ${String(MAX_REQUESTS_PER_TEST)} requests in one test: a request loop?`,
+        ),
+      );
+    }
+    // Vitest cannot read a jsdom Blob (a chosen file) as a fetch body, which
+    // a browser can; the bytes are handed over instead. Tests only: the app
+    // sends the File itself, so the browser streams it from disk.
+    const body = init?.body;
+    if (body instanceof Blob) {
+      return body
+        .arrayBuffer()
+        .then((bytes) => mockedFetch(input, { ...init, body: bytes }));
+    }
+    return mockedFetch(input, init);
+  };
+});
+beforeEach(() => {
+  requests = 0;
+});
+afterEach(() => {
+  cleanup();
+  server.resetHandlers();
+  setCsrfToken(null);
+  // The client's hooks are module state: one test's spies must not leak over.
+  configureClient({
+    onUnauthenticated: () => undefined,
+    onPasswordChangeRequired: () => undefined,
+    refreshCsrfToken: () => Promise.resolve(null),
+  });
+});
+afterAll(() => {
+  server.close();
+});
+```
+
+`apps/frontend/src/app/routes.tsx`:
+
+```tsx
+import type { RouteObject } from "react-router";
+import { ImportsPage } from "../admin/ImportsPage";
+import { ReprocessPage } from "../admin/ReprocessPage";
+import { UsersPage } from "../admin/UsersPage";
+import { LoginPage } from "../auth/LoginPage";
+import { PasswordPage } from "../auth/PasswordPage";
+import { RequireAdmin } from "../auth/RequireAdmin";
+import { PASSWORD_PATH, RequireAuth } from "../auth/RequireAuth";
+import { DigestPage } from "../digests/DigestPage";
+import { DigestsPage } from "../digests/DigestsPage";
+import { FeedbackDetailPage } from "../feedback/FeedbackDetailPage";
+import { FeedbackListPage } from "../feedback/FeedbackListPage";
+import { AppLayout } from "../layout/AppLayout";
+import { NotFound } from "../layout/NotFound";
+
+/** The routes, shared by the browser router and the tests' memory router. */
+export const routes: RouteObject[] = [
+  { path: "/login", element: <LoginPage /> },
+  {
+    element: <RequireAuth />,
+    children: [
+      {
+        element: <AppLayout />,
+        children: [
+          {
+            index: true,
+            // Loaded on first visit: the chart library stays out of the main
+            // bundle, so the login and the list load without it.
+            lazy: async () => {
+              const { DashboardPage } =
+                await import("../dashboard/DashboardPage");
+              return { Component: DashboardPage };
+            },
+          },
+          { path: PASSWORD_PATH, element: <PasswordPage /> },
+          { path: "/feedback", element: <FeedbackListPage /> },
+          { path: "/feedback/:id", element: <FeedbackDetailPage /> },
+          { path: "/mismatch", element: <FeedbackListPage view="mismatch" /> },
+          { path: "/digests", element: <DigestsPage /> },
+          { path: "/digests/:week", element: <DigestPage /> },
+          {
+            element: <RequireAdmin />,
+            children: [
+              { path: "/imports", element: <ImportsPage /> },
+              { path: "/reprocess", element: <ReprocessPage /> },
+              { path: "/users", element: <UsersPage /> },
+            ],
+          },
+          { path: "*", element: <NotFound /> },
+        ],
+      },
+    ],
+  },
+];
+```
+
+`apps/frontend/src/layout/AppLayout.tsx`:
+
+```tsx
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { NavLink, Outlet, useNavigate } from "react-router";
+import { api } from "../api/client";
+import { clearSession, useSession } from "../auth/session";
+import { RoleBadge } from "../ui/RoleBadge";
+import { Button } from "../ui/Button";
+import { cx } from "../ui/cx";
+
+const NAV = [
+  { to: "/", label: "Dashboard", end: true },
+  { to: "/feedback", label: "Feedback", end: false },
+  { to: "/mismatch", label: "Mismatch", end: false },
+  { to: "/digests", label: "Digests", end: false },
+] as const;
+
+// Hidden from analysts; the pages check the role too, and the API answers 403.
+const ADMIN_NAV = [
+  { to: "/imports", label: "Import", end: false },
+  { to: "/reprocess", label: "Reprocess", end: false },
+  { to: "/users", label: "Users", end: false },
+] as const;
+
+function navClass({ isActive }: { isActive: boolean }) {
+  return cx(
+    "rounded-md px-3 py-1.5 text-sm font-medium",
+    isActive
+      ? "bg-accent-soft text-accent-strong"
+      : "text-muted hover:text-ink",
+  );
+}
+
+export function AppLayout() {
+  const session = useSession();
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const user = session.data?.user;
+
+  const logout = useMutation({
+    mutationFn: () => api("/auth/logout", { method: "POST" }),
+    // Forget the session locally even if the server could not be reached:
+    // the user asked to leave.
+    onSettled: () => {
+      clearSession(queryClient);
+      void navigate("/login", { replace: true });
+    },
+  });
+
+  return (
+    <div className="min-h-screen">
+      {/* The first Tab stop: keyboard users skip the navigation. */}
+      <a
+        href="#main"
+        className="sr-only rounded-md bg-surface px-3 py-2 focus:not-sr-only focus:absolute focus:top-2 focus:left-2"
+      >
+        Skip to content
+      </a>
+      <header className="border-b border-line bg-surface">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-4 px-4 py-3">
+          <span className="font-semibold">Feedback Insights</span>
+          {user && !user.mustChangePassword && (
+            <nav aria-label="Main" className="flex flex-wrap gap-1">
+              {[...NAV, ...(user.role === "admin" ? ADMIN_NAV : [])].map(
+                (item) => (
+                  <NavLink
+                    key={item.to}
+                    to={item.to}
+                    end={item.end}
+                    className={navClass}
+                  >
+                    {item.label}
+                  </NavLink>
+                ),
+              )}
+            </nav>
+          )}
+          <div className="ml-auto flex items-center gap-3 text-sm">
+            {user && (
+              <>
+                {/* The name and the role look different on purpose: "admin
+                    admin" read as one name when both were plain words. */}
+                <span className="flex items-center gap-2">
+                  <span className="text-muted">
+                    Signed in as{" "}
+                    <strong className="font-semibold text-ink">
+                      {user.username}
+                    </strong>
+                  </span>
+                  <RoleBadge role={user.role} />
+                </span>
+                {!user.mustChangePassword && (
+                  <NavLink to="/password" className={navClass}>
+                    Password
+                  </NavLink>
+                )}
+              </>
+            )}
+            <Button
+              size="sm"
+              onClick={() => {
+                logout.mutate();
+              }}
+              disabled={logout.isPending}
+            >
+              Log out
+            </Button>
+          </div>
+        </div>
+      </header>
+      <main
+        id="main"
+        tabIndex={-1}
+        className="mx-auto max-w-7xl px-4 py-6 focus:outline-none"
+      >
+        <Outlet />
+      </main>
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/ui/RoleBadge.tsx`:
+
+```tsx
+import type { Role } from "../api/types";
+import { cx } from "./cx";
+
+const tones: Record<Role, string> = {
+  admin: "border-accent bg-accent-soft text-accent-strong",
+  analyst: "border-line bg-neutral-soft text-neutral",
+};
+
+/**
+ * The user's role, shaped unlike any name (capitals, a square badge), so a user
+ * called "admin" with the role admin never reads as one word twice. Screen
+ * readers hear "role: admin".
+ */
+export function RoleBadge({ role }: { role: Role }) {
+  return (
+    <span
+      title={`Role: ${role}`}
+      className={cx(
+        "inline-flex items-center rounded border px-1.5 py-0.5 text-[0.6875rem] font-semibold tracking-wide uppercase",
+        tones[role],
+      )}
+    >
+      <span className="sr-only">role: </span>
+      {role}
+    </span>
+  );
+}
+```
+
+`apps/frontend/src/ui/ConfirmDialog.tsx`:
+
+```tsx
+import { useEffect, useId, useRef, type ReactNode } from "react";
+import { Button, type ButtonVariant } from "./Button";
+
+/**
+ * A confirmation in a native <dialog>, opened with showModal(): the browser
+ * traps the focus inside, makes the page behind it inert, and closes it on
+ * Esc. Nothing of that is written by hand here.
+ */
+export function ConfirmDialog({
+  open,
+  title,
+  children,
+  confirmLabel,
+  confirmVariant = "primary",
+  busy = false,
+  onConfirm,
+  onCancel,
+}: {
+  open: boolean;
+  title: string;
+  children: ReactNode;
+  confirmLabel: string;
+  confirmVariant?: ButtonVariant;
+  busy?: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    if (open && !dialog.open) dialog.showModal();
+    if (!open && dialog.open) dialog.close();
+  }, [open]);
+
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby={titleId}
+      // Esc closes the dialog in the browser: tell the parent, so its state
+      // follows.
+      onClose={() => {
+        if (open) onCancel();
+      }}
+      className="m-auto w-full max-w-md rounded-lg border border-line bg-surface p-6 text-ink shadow-xl backdrop:bg-ink/40"
+    >
+      <h2 id={titleId} className="mb-3 text-lg font-semibold">
+        {title}
+      </h2>
+      <div className="space-y-2 text-sm">{children}</div>
+      <div className="mt-6 flex justify-end gap-2">
+        {/* The safe choice first: it gets the focus when the dialog opens. */}
+        <Button onClick={onCancel} disabled={busy}>
+          Cancel
+        </Button>
+        <Button variant={confirmVariant} onClick={onConfirm} disabled={busy}>
+          {confirmLabel}
+        </Button>
+      </div>
+    </dialog>
+  );
+}
+```
+
+`apps/frontend/src/auth/RequireAdmin.tsx`:
+
+```tsx
+import { Outlet } from "react-router";
+import { PageHeader } from "../ui/PageHeader";
+import { useSession } from "./session";
+
+/**
+ * The admin pages' gate. The menu hides them from analysts, and the backend
+ * answers 403 anyway; this covers a typed or bookmarked address.
+ */
+export function RequireAdmin() {
+  const session = useSession();
+  if (session.data?.user.role !== "admin") {
+    return (
+      <PageHeader
+        title="Not allowed"
+        description="This page is for admins. Ask an admin if you need it."
+      />
+    );
+  }
+  return <Outlet />;
+}
+```
+
+`apps/frontend/src/feedback/filters.ts`:
+
+```ts
+/**
+ * The list's filters live in the URL: a filtered list can be bookmarked and
+ * shared, and the back button and a reload keep it. This module turns the URL
+ * into filters (checking every value: a URL is user input) and the filters
+ * into the URL and into the API's query.
+ */
+import { toQuery, type QueryValue } from "../api/client";
+import type {
+  Channel,
+  Sentiment,
+  SortKey,
+  Status,
+  TopicCode,
+  Urgency,
+} from "../api/types";
+import {
+  CHANNELS,
+  SENTIMENTS,
+  SORT_KEYS,
+  STATUSES,
+  TOPIC_CODES,
+  URGENCIES,
+} from "../api/vocabulary";
+
+export const PAGE_SIZE = 25;
+export const DEFAULT_SORT: SortKey = "-receivedAt";
+
+export interface FeedbackFilters {
+  /** UTC days, YYYY-MM-DD; `to` is inclusive here (the API's is exclusive). */
+  from: string | null;
+  to: string | null;
+  channel: Channel[];
+  product: string[];
+  sentiment: Sentiment[];
+  urgency: Urgency[];
+  status: Status[];
+  topic: TopicCode[];
+  humanReviewed: boolean | null;
+  mismatch: boolean;
+  q: string;
+  sort: SortKey;
+  page: number;
+}
+
+export const EMPTY_FILTERS: FeedbackFilters = {
+  from: null,
+  to: null,
+  channel: [],
+  product: [],
+  sentiment: [],
+  urgency: [],
+  status: [],
+  topic: [],
+  humanReviewed: null,
+  mismatch: false,
+  q: "",
+  sort: DEFAULT_SORT,
+  page: 1,
+};
+
+/** The list filters a person can set (not the paging and the order). */
+export type ListKey =
+  "channel" | "product" | "sentiment" | "urgency" | "status" | "topic";
+
+const MAX_SEARCH = 200; // the API's limit
+const MAX_PRODUCT = 100;
+
+function oneOf<T extends string>(allowed: readonly T[], values: string[]): T[] {
+  const set = new Set<string>(allowed);
+  // Unknown values are dropped, duplicates too: a hand-edited URL must never
+  // turn into a 422 from the API.
+  return [...new Set(values)].filter((v): v is T => set.has(v));
+}
+
+export function isUtcDay(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  // "2026-02-31" parses to 3 March: compare back to catch it.
+  return !Number.isNaN(date.getTime()) && date.toISOString().startsWith(value);
+}
+
+function day(value: string | null): string | null {
+  return value !== null && isUtcDay(value) ? value : null;
+}
+
+function nextDay(value: string): string {
+  const date = new Date(`${value}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + 1);
+  return date.toISOString().slice(0, 10);
+}
+
+export function parseFilters(params: URLSearchParams): FeedbackFilters {
+  const q = (params.get("q") ?? "").slice(0, MAX_SEARCH);
+  const sortParam = params.get("sort") ?? "";
+  let sort = oneOf(SORT_KEYS, [sortParam])[0] ?? DEFAULT_SORT;
+  // The API refuses "relevance" without a search.
+  if (sort === "relevance" && !q.trim()) sort = DEFAULT_SORT;
+  const page = Number.parseInt(params.get("page") ?? "1", 10);
+  const reviewed = params.get("humanReviewed");
+  return {
+    from: day(params.get("from")),
+    to: day(params.get("to")),
+    channel: oneOf(CHANNELS, params.getAll("channel")),
+    product: [...new Set(params.getAll("product"))].filter(
+      (p) => p !== "" && p.length <= MAX_PRODUCT,
+    ),
+    sentiment: oneOf(SENTIMENTS, params.getAll("sentiment")),
+    urgency: oneOf(URGENCIES, params.getAll("urgency")),
+    status: oneOf(STATUSES, params.getAll("status")),
+    topic: oneOf(TOPIC_CODES, params.getAll("topic")),
+    humanReviewed:
+      reviewed === "true" ? true : reviewed === "false" ? false : null,
+    mismatch: params.get("mismatch") === "true",
+    q,
+    sort,
+    page: Number.isFinite(page) && page >= 1 ? page : 1,
+  };
+}
+
+/** The URL's query: only what differs from the defaults, so links stay short. */
+export function filtersToParams(f: FeedbackFilters): URLSearchParams {
+  return new URLSearchParams(
+    toQuery({
+      from: f.from,
+      to: f.to,
+      channel: f.channel,
+      product: f.product,
+      sentiment: f.sentiment,
+      urgency: f.urgency,
+      status: f.status,
+      topic: f.topic,
+      humanReviewed: f.humanReviewed,
+      mismatch: f.mismatch || null,
+      q: f.q.trim(),
+      sort: f.sort === DEFAULT_SORT ? null : f.sort,
+      page: f.page === 1 ? null : f.page,
+    }),
+  );
+}
+
+/**
+ * The filter part of the API's query, shared by the list, the export and the
+ * dashboard's numbers. A day picked in the filter is a UTC day, as the digest
+ * and the dashboard count them; the API's `to` is exclusive, so the day after
+ * the last one is sent.
+ */
+export function apiFilterValues(
+  f: FeedbackFilters,
+): Record<string, QueryValue | readonly QueryValue[]> {
+  return {
+    from: f.from ? `${f.from}T00:00:00Z` : null,
+    to: f.to ? `${nextDay(f.to)}T00:00:00Z` : null,
+    channel: f.channel,
+    product: f.product,
+    sentiment: f.sentiment,
+    urgency: f.urgency,
+    status: f.status,
+    topic: f.topic,
+    humanReviewed: f.humanReviewed,
+    mismatch: f.mismatch || null,
+    q: f.q.trim(),
+  };
+}
+
+/** The list's API query for these filters, with the order and the page. */
+export function apiQuery(f: FeedbackFilters, paging = true): string {
+  return toQuery({
+    ...apiFilterValues(f),
+    sort: f.sort,
+    page: paging ? f.page : null,
+    pageSize: paging ? PAGE_SIZE : null,
+  });
+}
+
+/**
+ * A link to the list showing these filters with a few more set: what the
+ * dashboard links to, so the list's total is the number that was clicked.
+ */
+export function listHref(
+  f: FeedbackFilters,
+  patch: Partial<FeedbackFilters> = {},
+  path = "/feedback",
+): string {
+  const params = filtersToParams({
+    ...f,
+    sort: DEFAULT_SORT,
+    page: 1,
+    ...patch,
+  });
+  const query = params.toString();
+  return query ? `${path}?${query}` : path;
+}
+
+/** How many filters are set (paging, order and search not counted). */
+export function activeFilterCount(f: FeedbackFilters): number {
+  const lists: ListKey[] = [
+    "channel",
+    "product",
+    "sentiment",
+    "urgency",
+    "status",
+    "topic",
+  ];
+  return (
+    lists.reduce((n, key) => n + (f[key].length > 0 ? 1 : 0), 0) +
+    (f.from ? 1 : 0) +
+    (f.to ? 1 : 0) +
+    (f.humanReviewed === null ? 0 : 1) +
+    (f.mismatch ? 1 : 0)
+  );
+}
+```
+
+`apps/frontend/src/feedback/FeedbackListPage.tsx`:
+
+```tsx
+import { useCallback } from "react";
+import { useLocation, useSearchParams } from "react-router";
+import { ApiError } from "../api/client";
+import { SORT_KEYS, SORT_LABELS } from "../api/vocabulary";
+import { Alert } from "../ui/Alert";
+import { buttonClass } from "../ui/Button";
+import { formatCount } from "../ui/format";
+import { Loading } from "../ui/Loading";
+import { PageHeader } from "../ui/PageHeader";
+import { Select } from "../ui/Select";
+import { FeedbackRow } from "./FeedbackRow";
+import { FilterPanel } from "./FilterPanel";
+import {
+  apiQuery,
+  filtersToParams,
+  PAGE_SIZE,
+  parseFilters,
+  type FeedbackFilters,
+} from "./filters";
+import { Pagination } from "./Pagination";
+import { useFeedbackList } from "./queries";
+import { SearchBox } from "./SearchBox";
+
+/**
+ * The list. The mismatch view is the same page with one filter fixed: the
+ * stars and the AI's sentiment disagree (4-5 stars with a negative text, or
+ * 1-2 stars with a positive one).
+ */
+export function FeedbackListPage({
+  view = "all",
+}: {
+  view?: "all" | "mismatch";
+}) {
+  const [params, setParams] = useSearchParams();
+  const location = useLocation();
+  const mismatchView = view === "mismatch";
+  const filters = {
+    ...parseFilters(params),
+    ...(mismatchView ? { mismatch: true } : {}),
+  };
+  const list = useFeedbackList(filters);
+
+  // Any change but paging starts again at page 1: page 7 of the old filter
+  // may not exist in the new one.
+  const change = useCallback(
+    (patch: Partial<FeedbackFilters>) => {
+      setParams((current) => {
+        const next = { ...parseFilters(current), page: 1, ...patch };
+        // The view fixes it; the address need not say it again.
+        return filtersToParams(
+          mismatchView ? { ...next, mismatch: false } : next,
+        );
+      });
+    },
+    [setParams, mismatchView],
+  );
+  const search = useCallback(
+    (q: string) => {
+      change(
+        q.trim()
+          ? { q }
+          : {
+              q: "",
+              sort: filters.sort === "relevance" ? "-receivedAt" : filters.sort,
+            },
+      );
+    },
+    [change, filters.sort],
+  );
+
+  const sortOptions = SORT_KEYS.filter(
+    (key) => key !== "relevance" || filters.q.trim(),
+  ).map((key) => ({ value: key, label: SORT_LABELS[key] }));
+  const hrefFor = (page: number) =>
+    `?${filtersToParams({ ...filters, mismatch: !mismatchView && filters.mismatch, page }).toString()}`;
+  const exportHref = `/api/feedback/export.csv${apiQuery(filters, false)}`;
+
+  return (
+    <div>
+      <PageHeader
+        title={mismatchView ? "Stars and text disagree" : "Feedback"}
+        description={
+          <>
+            {mismatchView &&
+              "4 or 5 stars with a negative text, or 1 or 2 stars with a positive one: the AI may be wrong, or the customer chose the stars carelessly. "}
+            {list.data
+              ? `${formatCount(list.data.total)} item${list.data.total === 1 ? "" : "s"} match.`
+              : !mismatchView && "Every imported item, with the AI's tags."}
+          </>
+        }
+        actions={
+          // A plain link: a GET with the session cookie, so the browser
+          // downloads the file itself, however large.
+          <a href={exportHref} className={buttonClass("secondary")} download>
+            Export CSV
+          </a>
+        }
+      />
+      <div className="grid gap-6 lg:grid-cols-[16rem_1fr]">
+        <FilterPanel
+          filters={filters}
+          onChange={change}
+          fixedMismatch={mismatchView}
+        />
+        <div className="min-w-0">
+          <div className="mb-4 flex flex-wrap items-end gap-3">
+            <SearchBox value={filters.q} onSearch={search} />
+            <Select
+              label="Order"
+              className="mb-5 w-48"
+              options={sortOptions}
+              value={filters.sort}
+              onChange={(e) => {
+                change({ sort: e.target.value as FeedbackFilters["sort"] });
+              }}
+            />
+          </div>
+          {list.isPending && <Loading />}
+          {list.isError && (
+            <Alert tone="error">
+              {list.error instanceof ApiError
+                ? list.error.message
+                : "The list could not be loaded."}
+            </Alert>
+          )}
+          {list.data?.items.length === 0 && (
+            <Alert>No feedback matches these filters.</Alert>
+          )}
+          {list.data && list.data.items.length > 0 && (
+            <>
+              <ol
+                aria-label="Feedback items"
+                aria-busy={list.isFetching}
+                className="space-y-3"
+              >
+                {list.data.items.map((item) => (
+                  <FeedbackRow
+                    key={item.id}
+                    item={item}
+                    listSearch={location.search}
+                    showMismatch={mismatchView}
+                  />
+                ))}
+              </ol>
+              <Pagination
+                page={filters.page}
+                pageSize={PAGE_SIZE}
+                total={list.data.total}
+                hrefFor={hrefFor}
+              />
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/dashboard/chart.ts`:
+
+```ts
+import type { Sentiment } from "../api/types";
+
+/** The order of a stack: negative at the baseline, as the eye reads it first. */
+export const STACK: readonly Sentiment[] = ["negative", "neutral", "positive"];
+
+export const SENTIMENT_COLOR: Record<Sentiment, string> = {
+  negative: "var(--chart-negative)",
+  neutral: "var(--chart-neutral)",
+  positive: "var(--chart-positive)",
+};
+
+export const SENTIMENT_NAME: Record<Sentiment, string> = {
+  negative: "Negative",
+  neutral: "Neutral",
+  positive: "Positive",
+};
+
+/** The chart's surface, drawn between stacked segments as a 2px gap. */
+export const GAP = { stroke: "#ffffff", strokeWidth: 2 } as const;
+
+export const AXIS = {
+  stroke: "var(--chart-axis)",
+  tick: { fill: "var(--chart-ink)", fontSize: 12 },
+  tickLine: false,
+} as const;
+
+/** Bars never fill their slot: at most 24px thick. */
+export const MAX_BAR = 24;
+
+/** The last segment of a stack gets the rounded end, the baseline stays square. */
+export function radius(
+  sentiment: Sentiment,
+  layout: "columns" | "rows",
+): [number, number, number, number] {
+  if (sentiment !== STACK.at(-1)) return [0, 0, 0, 0];
+  return layout === "columns" ? [4, 4, 0, 0] : [0, 4, 4, 0];
+}
+
+const dayLabel = new Intl.DateTimeFormat(undefined, {
+  day: "numeric",
+  month: "short",
+  timeZone: "UTC",
+});
+const fullDay = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeZone: "UTC",
+});
+
+/** A UTC day (YYYY-MM-DD) as a short label, read in UTC like the data. */
+export function shortDay(day: string): string {
+  return dayLabel.format(new Date(`${day}T00:00:00Z`));
+}
+
+export function longDay(day: string): string {
+  return fullDay.format(new Date(`${day}T00:00:00Z`));
+}
+
+export function addDays(day: string, days: number): string {
+  const date = new Date(`${day}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+```
+
+`apps/frontend/src/dashboard/queries.ts`:
+
+```ts
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { api, toQuery } from "../api/client";
+import type { Digest, FeedbackPage, Stats } from "../api/types";
+import { apiFilterValues, type FeedbackFilters } from "../feedback/filters";
+
+export function useStats(filters: FeedbackFilters) {
+  const query = toQuery(apiFilterValues(filters));
+  return useQuery({
+    queryKey: ["stats", query],
+    queryFn: ({ signal }) => api<Stats>(`/stats${query}`, { signal }),
+    // The charts keep their last picture while new numbers load: no jump.
+    placeholderData: keepPreviousData,
+  });
+}
+
+export const URGENT_COUNT = 5;
+
+/** The newest high-urgency items no person has looked at, within the filters. */
+export function urgentFilters(filters: FeedbackFilters): FeedbackFilters {
+  return { ...filters, urgency: ["high"], humanReviewed: false };
+}
+
+export function useUrgent(filters: FeedbackFilters) {
+  const query = toQuery({
+    ...apiFilterValues(urgentFilters(filters)),
+    sort: "-receivedAt",
+    pageSize: URGENT_COUNT,
+  });
+  return useQuery({
+    queryKey: ["feedback", "list", query],
+    queryFn: ({ signal }) => api<FeedbackPage>(`/feedback${query}`, { signal }),
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useDigests(limit: number) {
+  return useQuery({
+    queryKey: ["digests", limit],
+    queryFn: ({ signal }) =>
+      api<Digest[]>(`/digests?limit=${String(limit)}`, { signal }),
+  });
+}
+```
+
+`apps/frontend/src/dashboard/DashboardPage.tsx`:
+
+```tsx
+import { useCallback } from "react";
+import { Link, useSearchParams } from "react-router";
+import { ApiError } from "../api/client";
+import type { Kpis } from "../api/types";
+import { CHANNEL_LABELS, CHANNELS } from "../api/vocabulary";
+import {
+  filtersToParams,
+  listHref,
+  parseFilters,
+  type FeedbackFilters,
+} from "../feedback/filters";
+import { FeedbackRow } from "../feedback/FeedbackRow";
+import { useProducts } from "../feedback/queries";
+import { Alert } from "../ui/Alert";
+import { Button } from "../ui/Button";
+import { Card } from "../ui/Card";
+import { cx } from "../ui/cx";
+import { Field } from "../ui/Field";
+import { formatCount } from "../ui/format";
+import { Loading } from "../ui/Loading";
+import { PageHeader } from "../ui/PageHeader";
+import { Select } from "../ui/Select";
+import { addDays, longDay } from "./chart";
+import {
+  URGENT_COUNT,
+  urgentFilters,
+  useDigests,
+  useStats,
+  useUrgent,
+} from "./queries";
+import { SentimentChart } from "./SentimentChart";
+import { TopicChart } from "./TopicChart";
+
+const RANGES = [
+  { value: "all", label: "All time", days: null },
+  { value: "30", label: "Last 30 days", days: 30 },
+  { value: "90", label: "Last 90 days", days: 90 },
+  { value: "365", label: "Last 12 months", days: 365 },
+  { value: "custom", label: "Custom", days: null },
+] as const;
+
+function todayUtc(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+/** The preset the range matches, or "custom". */
+function rangeOf(f: FeedbackFilters, today: string): string {
+  if (!f.from && !f.to) return "all";
+  const preset = RANGES.find(
+    (r) =>
+      r.days !== null &&
+      f.to === today &&
+      f.from === addDays(today, 1 - r.days),
+  );
+  return preset?.value ?? "custom";
+}
+
+interface Tile {
+  key: keyof Kpis;
+  label: string;
+  href: (f: FeedbackFilters) => string;
+}
+
+// Each tile opens the list that shows exactly its items (the backend counts
+// them with the same conditions, and a test holds it to that).
+const TILES: Tile[] = [
+  { key: "total", label: "Feedback items", href: (f) => listHref(f) },
+  {
+    key: "tagged",
+    label: "Tagged",
+    href: (f) => listHref(f, { status: ["done"] }),
+  },
+  {
+    key: "negative",
+    label: "Negative",
+    href: (f) => listHref(f, { sentiment: ["negative"] }),
+  },
+  {
+    key: "highUrgency",
+    label: "High urgency",
+    href: (f) => listHref(f, { urgency: ["high"] }),
+  },
+  {
+    key: "mismatch",
+    label: "Stars and text disagree",
+    href: (f) => listHref(f, {}, "/mismatch"),
+  },
+  {
+    key: "humanReviewed",
+    label: "Reviewed by a person",
+    href: (f) => listHref(f, { humanReviewed: true }),
+  },
+];
+
+function share(part: number, whole: number): string | null {
+  return whole > 0 ? `${Math.round((part / whole) * 100)}% of all` : null;
+}
+
+export function DashboardPage() {
+  const [params, setParams] = useSearchParams();
+  const filters = parseFilters(params);
+  const stats = useStats(filters);
+  const urgent = useUrgent(filters);
+  const digests = useDigests(1);
+  const products = useProducts();
+  const today = todayUtc();
+
+  const change = useCallback(
+    (patch: Partial<FeedbackFilters>) => {
+      setParams((current) =>
+        filtersToParams({ ...parseFilters(current), page: 1, ...patch }),
+      );
+    },
+    [setParams],
+  );
+
+  const range = rangeOf(filters, today);
+  const latest = digests.data?.[0];
+
+  return (
+    <div>
+      <PageHeader
+        title="Dashboard"
+        description="What customers wrote about, and how they felt. Every number opens the items behind it."
+      />
+
+      {/* One row of filters above everything they scope. */}
+      <form
+        aria-label="Dashboard filters"
+        className="mb-6 flex flex-wrap items-start gap-3 rounded-lg border border-line bg-surface p-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+        }}
+      >
+        <Select
+          label="Range"
+          className="w-40"
+          options={RANGES}
+          value={range}
+          onChange={(e) => {
+            const preset = RANGES.find((r) => r.value === e.target.value);
+            if (!preset || preset.value === "custom") return;
+            change(
+              preset.days === null
+                ? { from: null, to: null }
+                : { from: addDays(today, 1 - preset.days), to: today },
+            );
+          }}
+        />
+        <Field
+          label="From"
+          hint="UTC day"
+          type="date"
+          className="w-40"
+          value={filters.from ?? ""}
+          onChange={(e) => {
+            change({ from: e.target.value || null });
+          }}
+        />
+        <Field
+          label="To"
+          hint="UTC day, included"
+          type="date"
+          className="w-40"
+          value={filters.to ?? ""}
+          onChange={(e) => {
+            change({ to: e.target.value || null });
+          }}
+        />
+        <Select
+          label="Channel"
+          className="w-40"
+          options={[
+            { value: "", label: "All channels" },
+            ...CHANNELS.map((c) => ({ value: c, label: CHANNEL_LABELS[c] })),
+          ]}
+          value={filters.channel.length === 1 ? (filters.channel[0] ?? "") : ""}
+          onChange={(e) => {
+            const value = e.target.value as
+              FeedbackFilters["channel"][number] | "";
+            change({ channel: value ? [value] : [] });
+          }}
+        />
+        <Select
+          label="Product"
+          className="w-48"
+          options={[
+            { value: "", label: "All products" },
+            ...(products.data ?? []).map((p) => ({ value: p, label: p })),
+          ]}
+          value={filters.product.length === 1 ? (filters.product[0] ?? "") : ""}
+          onChange={(e) => {
+            change({ product: e.target.value ? [e.target.value] : [] });
+          }}
+        />
+        {params.size > 0 && (
+          <Button
+            variant="ghost"
+            className="mt-6"
+            onClick={() => {
+              setParams(new URLSearchParams());
+            }}
+          >
+            Clear
+          </Button>
+        )}
+      </form>
+
+      {stats.isPending && <Loading />}
+      {stats.isError && (
+        <Alert tone="error">
+          {stats.error instanceof ApiError
+            ? stats.error.message
+            : "The numbers could not be loaded."}
+        </Alert>
+      )}
+      {stats.data && (
+        <div
+          aria-busy={stats.isFetching}
+          className={cx(
+            "space-y-6 transition-opacity",
+            stats.isPlaceholderData && "opacity-60",
+          )}
+        >
+          <ul
+            aria-label="Key numbers"
+            className="grid gap-3 sm:grid-cols-3 lg:grid-cols-6"
+          >
+            {TILES.map((tile) => {
+              const value = stats.data.kpis[tile.key];
+              const of =
+                tile.key === "total"
+                  ? null
+                  : share(value, stats.data.kpis.total);
+              return (
+                <li key={tile.key}>
+                  <Link
+                    to={tile.href(filters)}
+                    className="block h-full rounded-lg border border-line bg-surface p-4 hover:border-accent"
+                  >
+                    <span className="block text-sm text-muted">
+                      {tile.label}
+                    </span>
+                    <span className="mt-1 block text-2xl font-semibold">
+                      {formatCount(value)}
+                    </span>
+                    {of && <span className="text-xs text-muted">{of}</span>}
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+
+          {stats.data.kpis.total === 0 ? (
+            <Alert>No feedback in this range.</Alert>
+          ) : (
+            <div className="grid gap-6 xl:grid-cols-2">
+              <Card title="Sentiment over time">
+                <SentimentChart stats={stats.data} filters={filters} />
+              </Card>
+              <Card title="Topics">
+                {stats.data.topics.length > 0 ? (
+                  <TopicChart topics={stats.data.topics} filters={filters} />
+                ) : (
+                  <p className="text-sm text-muted">No topics tagged yet.</p>
+                )}
+              </Card>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="mt-6 grid gap-6 xl:grid-cols-2">
+        <Card
+          title="Urgent, not reviewed yet"
+          actions={
+            urgent.data && urgent.data.total > URGENT_COUNT ? (
+              <Link
+                to={listHref(urgentFilters(filters))}
+                className="text-sm text-accent hover:text-accent-strong"
+              >
+                All {formatCount(urgent.data.total)}
+              </Link>
+            ) : null
+          }
+        >
+          {urgent.isPending && <Loading />}
+          {urgent.isError && (
+            <Alert tone="error">The urgent items could not be loaded.</Alert>
+          )}
+          {urgent.data?.items.length === 0 && (
+            <p className="text-sm text-muted">
+              Nothing urgent waits for a person.
+            </p>
+          )}
+          {urgent.data && urgent.data.items.length > 0 && (
+            <ol aria-label="Urgent items" className="space-y-3">
+              {urgent.data.items.map((item) => (
+                <FeedbackRow key={item.id} item={item} listSearch="" />
+              ))}
+            </ol>
+          )}
+        </Card>
+        <Card
+          title="Latest weekly digest"
+          actions={
+            <Link
+              to="/digests"
+              className="text-sm text-accent hover:text-accent-strong"
+            >
+              All digests
+            </Link>
+          }
+        >
+          {digests.isPending && <Loading />}
+          {digests.isError && (
+            <Alert tone="error">The digest could not be loaded.</Alert>
+          )}
+          {digests.data?.length === 0 && (
+            <p className="text-sm text-muted">
+              No digest yet. The <code>digest</code> command writes one a week.
+            </p>
+          )}
+          {latest && (
+            <div className="text-sm">
+              <p className="mb-2 text-xs text-muted">
+                Week of {longDay(latest.weekStart)}, all feedback (the filters
+                above do not apply)
+              </p>
+              <p className="line-clamp-6 whitespace-pre-line">{latest.text}</p>
+              <Link
+                to={`/digests/${latest.weekStart}`}
+                className="mt-2 inline-block text-accent hover:text-accent-strong"
+              >
+                Read the whole digest
+              </Link>
+            </div>
+          )}
+        </Card>
+      </div>
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/dashboard/SentimentChart.tsx`:
+
+```tsx
+import { Link, useNavigate } from "react-router";
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Legend,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import type { Sentiment, SentimentPoint, Stats } from "../api/types";
+import { listHref, type FeedbackFilters } from "../feedback/filters";
+import { formatCount } from "../ui/format";
+import {
+  addDays,
+  AXIS,
+  GAP,
+  longDay,
+  MAX_BAR,
+  radius,
+  SENTIMENT_COLOR,
+  SENTIMENT_NAME,
+  shortDay,
+  STACK,
+} from "./chart";
+
+/**
+ * The days a bar stands for, cut to the filter's own range: a week bar at the
+ * edge of the range counts only the filtered days, and its link must too.
+ */
+export function bucketDays(
+  point: SentimentPoint,
+  bucket: Stats["bucket"],
+  filters: FeedbackFilters,
+): { from: string; to: string } {
+  let from = point.start;
+  let to = bucket === "week" ? addDays(point.start, 6) : point.start;
+  if (filters.from && filters.from > from) from = filters.from;
+  if (filters.to && filters.to < to) to = filters.to;
+  return { from, to };
+}
+
+function bucketName(point: SentimentPoint, bucket: Stats["bucket"]): string {
+  return bucket === "week"
+    ? `Week of ${longDay(point.start)}`
+    : longDay(point.start);
+}
+
+/** Sentiment per day or week: stacked columns, one stack per bucket. */
+export function SentimentChart({
+  stats,
+  filters,
+}: {
+  stats: Stats;
+  filters: FeedbackFilters;
+}) {
+  const navigate = useNavigate();
+  const points = stats.sentimentOverTime;
+  const untagged = points.reduce((n, p) => n + p.untagged, 0);
+  const open = (point: SentimentPoint, sentiment?: Sentiment) => {
+    const days = bucketDays(point, stats.bucket, filters);
+    void navigate(
+      listHref(filters, {
+        ...days,
+        ...(sentiment ? { sentiment: [sentiment] } : {}),
+      }),
+    );
+  };
+
+  return (
+    <div>
+      <p className="mb-3 text-xs text-muted">
+        Tagged items per{" "}
+        {stats.bucket === "week" ? "week (from Monday)" : "day"}, UTC. Click a
+        bar to see its items.
+        {untagged > 0 &&
+          ` ${formatCount(untagged)} not tagged yet are not shown.`}
+      </p>
+      {/* The picture is for the eye; the table below carries every number. */}
+      <div aria-hidden="true" className="h-64">
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart
+            data={points}
+            margin={{ top: 4, right: 8, bottom: 0, left: -12 }}
+            accessibilityLayer={false}
+          >
+            <CartesianGrid vertical={false} stroke="var(--chart-grid)" />
+            <XAxis
+              dataKey="start"
+              tickFormatter={shortDay}
+              minTickGap={24}
+              {...AXIS}
+            />
+            <YAxis allowDecimals={false} {...AXIS} axisLine={false} />
+            <Tooltip
+              cursor={{ fill: "var(--chart-grid)", opacity: 0.5 }}
+              // The label is the bar's "start" day, a YYYY-MM-DD string.
+              labelFormatter={(label) =>
+                typeof label === "string" && label
+                  ? stats.bucket === "week"
+                    ? `Week of ${longDay(label)}`
+                    : longDay(label)
+                  : ""
+              }
+              formatter={(value, name) => [formatCount(Number(value)), name]}
+            />
+            <Legend iconType="square" wrapperStyle={{ fontSize: 12 }} />
+            {STACK.map((sentiment) => (
+              <Bar
+                key={sentiment}
+                dataKey={sentiment}
+                name={SENTIMENT_NAME[sentiment]}
+                stackId="sentiment"
+                fill={SENTIMENT_COLOR[sentiment]}
+                maxBarSize={MAX_BAR}
+                radius={radius(sentiment, "columns")}
+                cursor="pointer"
+                onClick={(_, index) => {
+                  const point = points[index];
+                  if (point) open(point, sentiment);
+                }}
+                {...GAP}
+              />
+            ))}
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+      <details className="mt-3 text-sm">
+        <summary className="cursor-pointer text-accent">
+          Show the numbers as a table
+        </summary>
+        <div className="mt-2 max-h-80 overflow-auto">
+          <table className="w-full text-left tabular-nums">
+            <caption className="sr-only">
+              Items per {stats.bucket} and sentiment
+            </caption>
+            <thead className="text-xs text-muted">
+              <tr>
+                <th scope="col" className="py-1 font-medium">
+                  {stats.bucket === "week" ? "Week" : "Day"}
+                </th>
+                {STACK.map((s) => (
+                  <th key={s} scope="col" className="py-1 font-medium">
+                    {SENTIMENT_NAME[s]}
+                  </th>
+                ))}
+                <th scope="col" className="py-1 font-medium">
+                  Not tagged
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {points.map((point) => (
+                <tr key={point.start} className="border-t border-line">
+                  <th scope="row" className="py-1 font-normal">
+                    <Link
+                      to={listHref(
+                        filters,
+                        bucketDays(point, stats.bucket, filters),
+                      )}
+                      className="hover:text-accent-strong"
+                    >
+                      {bucketName(point, stats.bucket)}
+                    </Link>
+                  </th>
+                  {STACK.map((s) => (
+                    <td key={s} className="py-1">
+                      {point[s] > 0 ? (
+                        <Link
+                          to={listHref(filters, {
+                            ...bucketDays(point, stats.bucket, filters),
+                            sentiment: [s],
+                          })}
+                          aria-label={`${formatCount(point[s])} ${SENTIMENT_NAME[s].toLowerCase()}, ${bucketName(point, stats.bucket)}`}
+                          className="hover:text-accent-strong"
+                        >
+                          {formatCount(point[s])}
+                        </Link>
+                      ) : (
+                        "0"
+                      )}
+                    </td>
+                  ))}
+                  <td className="py-1 text-muted">
+                    {formatCount(point.untagged)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/dashboard/TopicChart.tsx`:
+
+```tsx
+import { Link, useNavigate } from "react-router";
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Legend,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import type { Sentiment, TopicCount } from "../api/types";
+import { listHref, type FeedbackFilters } from "../feedback/filters";
+import { formatCount } from "../ui/format";
+import {
+  AXIS,
+  GAP,
+  MAX_BAR,
+  radius,
+  SENTIMENT_COLOR,
+  SENTIMENT_NAME,
+  STACK,
+} from "./chart";
+
+const ROW_HEIGHT = 34;
+
+/**
+ * The topics, the most mentioned first, each split by sentiment: ranked
+ * horizontal bars on one baseline compare better than a pie, and the long
+ * topic names fit on the left.
+ */
+export function TopicChart({
+  topics,
+  filters,
+}: {
+  topics: TopicCount[];
+  filters: FeedbackFilters;
+}) {
+  const navigate = useNavigate();
+  const open = (topic: TopicCount, sentiment?: Sentiment) => {
+    void navigate(
+      listHref(filters, {
+        topic: [topic.code],
+        ...(sentiment ? { sentiment: [sentiment] } : {}),
+      }),
+    );
+  };
+
+  return (
+    <div>
+      <p className="mb-3 text-xs text-muted">
+        An item can have up to three topics. Click a bar to see its items.
+      </p>
+      <div
+        aria-hidden="true"
+        style={{ height: topics.length * ROW_HEIGHT + 48 }}
+      >
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart
+            data={topics}
+            layout="vertical"
+            margin={{ top: 0, right: 16, bottom: 0, left: 0 }}
+            accessibilityLayer={false}
+          >
+            <CartesianGrid horizontal={false} stroke="var(--chart-grid)" />
+            <XAxis type="number" allowDecimals={false} {...AXIS} />
+            <YAxis
+              type="category"
+              dataKey="label"
+              width={150}
+              {...AXIS}
+              axisLine={false}
+            />
+            <Tooltip
+              cursor={{ fill: "var(--chart-grid)", opacity: 0.5 }}
+              formatter={(value, name) => [formatCount(Number(value)), name]}
+            />
+            <Legend iconType="square" wrapperStyle={{ fontSize: 12 }} />
+            {STACK.map((sentiment) => (
+              <Bar
+                key={sentiment}
+                dataKey={sentiment}
+                name={SENTIMENT_NAME[sentiment]}
+                stackId="sentiment"
+                fill={SENTIMENT_COLOR[sentiment]}
+                maxBarSize={MAX_BAR}
+                radius={radius(sentiment, "rows")}
+                cursor="pointer"
+                onClick={(_, index) => {
+                  const topic = topics[index];
+                  if (topic) open(topic, sentiment);
+                }}
+                {...GAP}
+              />
+            ))}
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+      <details className="mt-3 text-sm">
+        <summary className="cursor-pointer text-accent">
+          Show the numbers as a table
+        </summary>
+        <table className="mt-2 w-full text-left tabular-nums">
+          <caption className="sr-only">Items per topic and sentiment</caption>
+          <thead className="text-xs text-muted">
+            <tr>
+              <th scope="col" className="py-1 font-medium">
+                Topic
+              </th>
+              <th scope="col" className="py-1 font-medium">
+                All
+              </th>
+              {STACK.map((s) => (
+                <th key={s} scope="col" className="py-1 font-medium">
+                  {SENTIMENT_NAME[s]}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {topics.map((topic) => (
+              <tr key={topic.code} className="border-t border-line">
+                <th scope="row" className="py-1 font-normal">
+                  {topic.label}
+                </th>
+                <td className="py-1">
+                  <Link
+                    to={listHref(filters, { topic: [topic.code] })}
+                    aria-label={`${formatCount(topic.count)} items about ${topic.label}`}
+                    className="hover:text-accent-strong"
+                  >
+                    {formatCount(topic.count)}
+                  </Link>
+                </td>
+                {STACK.map((s) => (
+                  <td key={s} className="py-1">
+                    {topic[s] > 0 ? (
+                      <Link
+                        to={listHref(filters, {
+                          topic: [topic.code],
+                          sentiment: [s],
+                        })}
+                        aria-label={`${formatCount(topic[s])} ${SENTIMENT_NAME[s].toLowerCase()} about ${topic.label}`}
+                        className="hover:text-accent-strong"
+                      >
+                        {formatCount(topic[s])}
+                      </Link>
+                    ) : (
+                      "0"
+                    )}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </details>
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/digests/digestData.ts`:
+
+```ts
+/**
+ * The numbers behind a digest's text. The API sends them as a free-form object
+ * (`data`, written by the backend's digest/compute.py), so OpenAPI has no shape
+ * for them: they are read here defensively, and a field that is missing or of
+ * another type is simply not shown.
+ */
+
+export interface DigestSentiment {
+  name: string;
+  count: number;
+  share: number | null;
+  changePoints: number | null;
+}
+
+export interface DigestTopic {
+  code: string;
+  label: string;
+  count: number;
+  baselineAverage: number | null;
+  changePct: number | null;
+  negativeShare: number | null;
+}
+
+export interface DigestNumbers {
+  weekEnd: string | null;
+  baselineWeeks: number | null;
+  highUrgency: number | null;
+  highUrgencyChangePct: number | null;
+  mismatch: number | null;
+  corrections: number | null;
+  sentiment: DigestSentiment[];
+  topics: DigestTopic[];
+}
+
+type Obj = Record<string, unknown>;
+
+function isObj(value: unknown): value is Obj {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function num(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function str(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+export function readDigestData(data: Obj): DigestNumbers {
+  const sentiment: DigestSentiment[] = [];
+  if (isObj(data.sentiment)) {
+    for (const name of ["negative", "neutral", "positive"]) {
+      const s = data.sentiment[name];
+      if (isObj(s)) {
+        sentiment.push({
+          name,
+          count: num(s.count) ?? 0,
+          share: num(s.share),
+          changePoints: num(s.changePoints),
+        });
+      }
+    }
+  }
+  const topics: DigestTopic[] = [];
+  if (Array.isArray(data.topics)) {
+    for (const t of data.topics as unknown[]) {
+      if (!isObj(t)) continue;
+      const code = str(t.code);
+      const label = str(t.label);
+      if (code === null || label === null) continue;
+      topics.push({
+        code,
+        label,
+        count: num(t.count) ?? 0,
+        baselineAverage: num(t.baselineAverage),
+        changePct: num(t.changePct),
+        negativeShare: num(t.negativeShare),
+      });
+    }
+  }
+  const high = isObj(data.highUrgency) ? data.highUrgency : {};
+  return {
+    weekEnd: str(data.weekEnd),
+    baselineWeeks: num(data.baselineWeeks),
+    highUrgency: num(high.count),
+    highUrgencyChangePct: num(high.changePct),
+    mismatch: num(data.mismatch),
+    corrections: num(data.corrections),
+    sentiment,
+    topics,
+  };
+}
+
+const percent = new Intl.NumberFormat(undefined, {
+  style: "percent",
+  maximumFractionDigits: 0,
+});
+
+export function formatShare(value: number | null): string {
+  return value === null ? "–" : percent.format(value);
+}
+
+/** A signed change, "+12%" or "−3 points"; "–" when there is no baseline. */
+export function formatChange(
+  value: number | null,
+  unit: "%" | " points",
+): string {
+  if (value === null) return "–";
+  const sign = value > 0 ? "+" : value < 0 ? "−" : "±";
+  return `${sign}${String(Math.abs(value))}${unit}`;
+}
+```
+
+`apps/frontend/src/digests/DigestsPage.tsx`:
+
+```tsx
+import { useQuery } from "@tanstack/react-query";
+import { Link } from "react-router";
+import { api, ApiError } from "../api/client";
+import type { Digest } from "../api/types";
+import { longDay } from "../dashboard/chart";
+import { Alert } from "../ui/Alert";
+import { formatCount } from "../ui/format";
+import { Loading } from "../ui/Loading";
+import { PageHeader } from "../ui/PageHeader";
+
+/** Two years of weeks: as many as the API gives in one call. */
+const WEEKS = 104;
+
+export function DigestsPage() {
+  const digests = useQuery({
+    queryKey: ["digests", WEEKS],
+    queryFn: ({ signal }) =>
+      api<Digest[]>(`/digests?limit=${String(WEEKS)}`, { signal }),
+  });
+
+  return (
+    <div>
+      <PageHeader
+        title="Weekly digests"
+        description="One summary a week, Monday to Sunday (UTC), compared with the four weeks before."
+      />
+      {digests.isPending && <Loading />}
+      {digests.isError && (
+        <Alert tone="error">
+          {digests.error instanceof ApiError
+            ? digests.error.message
+            : "The digests could not be loaded."}
+        </Alert>
+      )}
+      {digests.data?.length === 0 && (
+        <Alert>
+          No digest yet. The <code>digest</code> command writes them, once a
+          week on the platform; locally:{" "}
+          <code>docker compose run --rm api digest</code>.
+        </Alert>
+      )}
+      {digests.data && digests.data.length > 0 && (
+        <table className="w-full rounded-lg border border-line bg-surface text-left text-sm tabular-nums">
+          <caption className="sr-only">
+            The weekly digests, newest first
+          </caption>
+          <thead className="text-xs text-muted">
+            <tr>
+              <th scope="col" className="px-4 py-2 font-medium">
+                Week
+              </th>
+              <th scope="col" className="px-4 py-2 font-medium">
+                Items
+              </th>
+              <th scope="col" className="px-4 py-2 font-medium">
+                Tagged
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {digests.data.map((d) => (
+              <tr key={d.weekStart} className="border-t border-line">
+                <th scope="row" className="px-4 py-2 font-normal">
+                  <Link
+                    to={`/digests/${d.weekStart}`}
+                    className="text-accent hover:text-accent-strong"
+                  >
+                    Week of {longDay(d.weekStart)}
+                  </Link>
+                </th>
+                <td className="px-4 py-2">{formatCount(d.itemCount)}</td>
+                <td className="px-4 py-2">{formatCount(d.taggedCount)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/digests/DigestPage.tsx`:
+
+```tsx
+import { useQuery } from "@tanstack/react-query";
+import { Link, useParams } from "react-router";
+import { api, ApiError } from "../api/client";
+import type { Digest } from "../api/types";
+import { addDays, longDay } from "../dashboard/chart";
+import { isUtcDay } from "../feedback/filters";
+import { Alert } from "../ui/Alert";
+import { buttonClass } from "../ui/Button";
+import { Card } from "../ui/Card";
+import { formatCount, formatDateTime } from "../ui/format";
+import { Loading } from "../ui/Loading";
+import { PageHeader } from "../ui/PageHeader";
+import { formatChange, formatShare, readDigestData } from "./digestData";
+
+function WeekNav({ monday }: { monday: string }) {
+  return (
+    <nav aria-label="Weeks" className="flex gap-2">
+      <Link to={`/digests/${addDays(monday, -7)}`} className={buttonClass()}>
+        Previous week
+      </Link>
+      <Link to={`/digests/${addDays(monday, 7)}`} className={buttonClass()}>
+        Next week
+      </Link>
+    </nav>
+  );
+}
+
+/** Any day of the week will do: the API finds its Monday. */
+export function DigestPage() {
+  const { week = "" } = useParams();
+  const valid = isUtcDay(week);
+  const digest = useQuery({
+    queryKey: ["digest", week],
+    queryFn: ({ signal }) => api<Digest>(`/digests/${week}`, { signal }),
+    enabled: valid,
+  });
+
+  if (!valid) {
+    return (
+      <PageHeader
+        title="Not a day"
+        description="The address should end in a day, such as /digests/2026-11-23."
+      />
+    );
+  }
+  const notFound =
+    digest.error instanceof ApiError && digest.error.status === 404;
+  const d = digest.data;
+  const numbers = d ? readDigestData(d.data) : null;
+
+  return (
+    <div>
+      <PageHeader
+        title={d ? `Week of ${longDay(d.weekStart)}` : "Weekly digest"}
+        description={
+          numbers?.weekEnd && d
+            ? `${longDay(d.weekStart)} to ${longDay(numbers.weekEnd)}, UTC. Written ${formatDateTime(d.updatedAt)}.`
+            : undefined
+        }
+        actions={
+          <>
+            <Link to="/digests" className={buttonClass("ghost")}>
+              All digests
+            </Link>
+            {d && <WeekNav monday={d.weekStart} />}
+            {notFound && <WeekNav monday={week} />}
+          </>
+        }
+      />
+      {digest.isPending && <Loading />}
+      {notFound && <Alert>No digest for that week.</Alert>}
+      {digest.isError && !notFound && (
+        <Alert tone="error">
+          {digest.error instanceof ApiError
+            ? digest.error.message
+            : "The digest could not be loaded."}
+        </Alert>
+      )}
+      {d && numbers && (
+        <div className="grid gap-6 lg:grid-cols-[3fr_2fr]">
+          <Card title="Summary">
+            {/* Text from the backend: rendered as text, never as HTML. */}
+            <p className="text-sm whitespace-pre-line">{d.text}</p>
+          </Card>
+          <Card title="The numbers">
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm tabular-nums">
+              <dt className="text-muted">Items</dt>
+              <dd>{formatCount(d.itemCount)}</dd>
+              <dt className="text-muted">Tagged</dt>
+              <dd>{formatCount(d.taggedCount)}</dd>
+              {numbers.highUrgency !== null && (
+                <>
+                  <dt className="text-muted">High urgency</dt>
+                  <dd>
+                    {formatCount(numbers.highUrgency)} (
+                    {formatChange(numbers.highUrgencyChangePct, "%")})
+                  </dd>
+                </>
+              )}
+              {numbers.mismatch !== null && (
+                <>
+                  <dt className="text-muted">Stars and text disagree</dt>
+                  <dd>{formatCount(numbers.mismatch)}</dd>
+                </>
+              )}
+              {numbers.corrections !== null && (
+                <>
+                  <dt className="text-muted">Corrections that week</dt>
+                  <dd>{formatCount(numbers.corrections)}</dd>
+                </>
+              )}
+            </dl>
+            {numbers.baselineWeeks !== null && (
+              <p className="mt-3 text-xs text-muted">
+                Changes compare with the average of the {numbers.baselineWeeks}{" "}
+                week
+                {numbers.baselineWeeks === 1 ? "" : "s"} before.
+              </p>
+            )}
+          </Card>
+          {numbers.sentiment.length > 0 && (
+            <Card title="Sentiment">
+              <table className="w-full text-left text-sm tabular-nums">
+                <thead className="text-xs text-muted">
+                  <tr>
+                    <th scope="col" className="py-1 font-medium">
+                      Sentiment
+                    </th>
+                    <th scope="col" className="py-1 font-medium">
+                      Items
+                    </th>
+                    <th scope="col" className="py-1 font-medium">
+                      Share
+                    </th>
+                    <th scope="col" className="py-1 font-medium">
+                      Change
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {numbers.sentiment.map((s) => (
+                    <tr key={s.name} className="border-t border-line">
+                      <th scope="row" className="py-1 font-normal capitalize">
+                        {s.name}
+                      </th>
+                      <td className="py-1">{formatCount(s.count)}</td>
+                      <td className="py-1">{formatShare(s.share)}</td>
+                      <td className="py-1">
+                        {formatChange(s.changePoints, " points")}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </Card>
+          )}
+          {numbers.topics.length > 0 && (
+            <Card title="Topics">
+              <table className="w-full text-left text-sm tabular-nums">
+                <thead className="text-xs text-muted">
+                  <tr>
+                    <th scope="col" className="py-1 font-medium">
+                      Topic
+                    </th>
+                    <th scope="col" className="py-1 font-medium">
+                      Items
+                    </th>
+                    <th scope="col" className="py-1 font-medium">
+                      Change
+                    </th>
+                    <th scope="col" className="py-1 font-medium">
+                      Negative
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {numbers.topics.map((t) => (
+                    <tr key={t.code} className="border-t border-line">
+                      <th scope="row" className="py-1 font-normal">
+                        {t.label}
+                      </th>
+                      <td className="py-1">{formatCount(t.count)}</td>
+                      <td className="py-1">{formatChange(t.changePct, "%")}</td>
+                      <td className="py-1">{formatShare(t.negativeShare)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </Card>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/admin/queries.ts`:
+
+```ts
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type QueryClient,
+} from "@tanstack/react-query";
+import { api, toQuery } from "../api/client";
+import type {
+  ImportJobDetail,
+  ImportJobPage,
+  ImportReport,
+  ReprocessIn,
+  ReprocessOut,
+  TagVersion,
+  User,
+  UserCreateIn,
+  UserUpdateIn,
+} from "../api/types";
+
+/** The server's default limit; the server checks it again and may differ. */
+export const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
+export const IMPORTS_PAGE_SIZE = 20;
+
+/** After new or re-queued items, every count on every page may be stale. */
+function invalidateItems(queryClient: QueryClient): void {
+  for (const key of [["feedback"], ["stats"], ["products"], ["tag-versions"]]) {
+    void queryClient.invalidateQueries({ queryKey: key });
+  }
+}
+
+export function useImports(page: number) {
+  return useQuery({
+    queryKey: ["imports", page],
+    queryFn: ({ signal }) =>
+      api<ImportJobPage>(
+        `/imports${toQuery({ page, pageSize: IMPORTS_PAGE_SIZE })}`,
+        { signal },
+      ),
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useImportErrors(id: number, enabled: boolean) {
+  return useQuery({
+    queryKey: ["imports", "detail", id],
+    queryFn: ({ signal }) => api<ImportJobDetail>(`/imports/${id}`, { signal }),
+    enabled,
+  });
+}
+
+/**
+ * Sends the file itself as the body (text/csv). The dry run checks it and
+ * writes nothing; the real import checks it all again.
+ */
+export function useImportFile() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ file, dryRun }: { file: File; dryRun: boolean }) =>
+      api<ImportReport>(
+        `/imports${toQuery({ dryRun: dryRun || null, filename: file.name })}`,
+        { method: "POST", body: file, contentType: "text/csv" },
+      ),
+    onSuccess: (report) => {
+      if (report.dryRun) return;
+      void queryClient.invalidateQueries({ queryKey: ["imports"] });
+      invalidateItems(queryClient);
+    },
+  });
+}
+
+export function useTagVersions() {
+  return useQuery({
+    queryKey: ["tag-versions"],
+    queryFn: ({ signal }) => api<TagVersion[]>("/tag-versions", { signal }),
+  });
+}
+
+export function useReprocess() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: ReprocessIn) =>
+      api<ReprocessOut>("/reprocess", { method: "POST", json: body }),
+    onSuccess: (result) => {
+      if (result.confirmed) invalidateItems(queryClient);
+    },
+  });
+}
+
+export function useUsers() {
+  return useQuery({
+    queryKey: ["users"],
+    queryFn: ({ signal }) => api<User[]>("/users", { signal }),
+  });
+}
+
+export function useCreateUser() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: UserCreateIn) =>
+      api<User>("/users", { method: "POST", json: body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["users"] });
+    },
+  });
+}
+
+export function useUpdateUser() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, ...body }: UserUpdateIn & { id: number }) =>
+      api<User>(`/users/${id}`, { method: "PATCH", json: body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["users"] });
+    },
+  });
+}
+
+export function useResetPassword() {
+  return useMutation({
+    mutationFn: ({
+      id,
+      temporaryPassword,
+    }: {
+      id: number;
+      temporaryPassword: string;
+    }) =>
+      api<undefined>(`/users/${id}/password`, {
+        method: "POST",
+        json: { temporaryPassword },
+      }),
+  });
+}
+```
+
+`apps/frontend/src/admin/ImportsPage.tsx`:
+
+```tsx
+import { useId, useState } from "react";
+import { Link, useSearchParams } from "react-router";
+import { ApiError } from "../api/client";
+import type { ImportJob, ImportReport, RowError } from "../api/types";
+import { Alert } from "../ui/Alert";
+import { Badge } from "../ui/Badge";
+import { Button } from "../ui/Button";
+import { Card } from "../ui/Card";
+import { controlClass } from "../ui/Field";
+import { formatCount, formatDateTime } from "../ui/format";
+import { Loading } from "../ui/Loading";
+import { PageHeader } from "../ui/PageHeader";
+import {
+  IMPORTS_PAGE_SIZE,
+  MAX_IMPORT_BYTES,
+  useImportErrors,
+  useImportFile,
+  useImports,
+} from "./queries";
+
+const MIB = 1024 * 1024;
+
+function message(error: unknown, fallback: string): string {
+  return error instanceof ApiError ? error.message : fallback;
+}
+
+function Counts({ report }: { report: ImportReport | ImportJob }) {
+  return (
+    <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-sm tabular-nums sm:grid-cols-4">
+      <div>
+        <dt className="text-muted">Rows</dt>
+        <dd className="text-lg font-semibold">
+          {formatCount(report.rowsTotal)}
+        </dd>
+      </div>
+      <div>
+        <dt className="text-muted">New</dt>
+        <dd className="text-lg font-semibold">{formatCount(report.rowsNew)}</dd>
+      </div>
+      <div>
+        <dt className="text-muted">Already imported</dt>
+        <dd className="text-lg font-semibold">
+          {formatCount(report.rowsDuplicate)}
+        </dd>
+      </div>
+      <div>
+        <dt className="text-muted">Invalid</dt>
+        <dd className="text-lg font-semibold">
+          {formatCount(report.rowsInvalid)}
+        </dd>
+      </div>
+    </dl>
+  );
+}
+
+function RowErrors({ errors }: { errors: RowError[] }) {
+  if (errors.length === 0) return null;
+  return (
+    <div className="mt-4 max-h-72 overflow-auto">
+      <table className="w-full text-left text-sm">
+        <caption className="mb-1 text-left text-xs text-muted">
+          The invalid rows are skipped; the others are imported.
+        </caption>
+        <thead className="text-xs text-muted">
+          <tr>
+            <th scope="col" className="py-1 font-medium">
+              Line
+            </th>
+            <th scope="col" className="py-1 font-medium">
+              ID
+            </th>
+            <th scope="col" className="py-1 font-medium">
+              Problem
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {errors.map((e) => (
+            <tr key={`${e.line}-${e.code}`} className="border-t border-line">
+              <td className="py-1 tabular-nums">{e.line}</td>
+              <td className="py-1">{e.externalId ?? "–"}</td>
+              <td className="py-1">{e.message}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function JobErrors({ job }: { job: ImportJob }) {
+  const [open, setOpen] = useState(false);
+  // Read only when opened: most jobs have no errors, and nobody opens the rest.
+  const detail = useImportErrors(job.id, open);
+  return (
+    <details
+      onToggle={(e) => {
+        setOpen(e.currentTarget.open);
+      }}
+    >
+      <summary className="cursor-pointer text-accent">
+        {formatCount(job.rowsInvalid)} invalid
+      </summary>
+      {detail.isPending && <Loading />}
+      {detail.isError && (
+        <Alert tone="error">
+          {message(detail.error, "The errors could not be loaded.")}
+        </Alert>
+      )}
+      {detail.data && <RowErrors errors={detail.data.errors} />}
+    </details>
+  );
+}
+
+function ImportHistory() {
+  const [params] = useSearchParams();
+  const page = Math.max(1, Number.parseInt(params.get("page") ?? "1", 10) || 1);
+  const jobs = useImports(page);
+  const pages = jobs.data
+    ? Math.max(1, Math.ceil(jobs.data.total / IMPORTS_PAGE_SIZE))
+    : 1;
+
+  return (
+    <Card title="Earlier imports">
+      {jobs.isPending && <Loading />}
+      {jobs.isError && (
+        <Alert tone="error">
+          {message(jobs.error, "The imports could not be loaded.")}
+        </Alert>
+      )}
+      {jobs.data?.items.length === 0 && (
+        <p className="text-sm text-muted">No import yet.</p>
+      )}
+      {jobs.data && jobs.data.items.length > 0 && (
+        <>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm tabular-nums">
+              <caption className="sr-only">
+                Earlier imports, newest first
+              </caption>
+              <thead className="text-xs text-muted">
+                <tr>
+                  <th scope="col" className="py-1 font-medium">
+                    Started
+                  </th>
+                  <th scope="col" className="py-1 font-medium">
+                    File
+                  </th>
+                  <th scope="col" className="py-1 font-medium">
+                    Status
+                  </th>
+                  <th scope="col" className="py-1 font-medium">
+                    New
+                  </th>
+                  <th scope="col" className="py-1 font-medium">
+                    Already imported
+                  </th>
+                  <th scope="col" className="py-1 font-medium">
+                    Invalid
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {jobs.data.items.map((job) => (
+                  <tr key={job.id} className="border-t border-line align-top">
+                    <td className="py-1.5">{formatDateTime(job.createdAt)}</td>
+                    <td className="py-1.5">
+                      {job.filename ??
+                        (job.source === "cli" ? "(command line)" : "–")}
+                    </td>
+                    <td className="py-1.5">
+                      <Badge
+                        tone={
+                          job.status === "done"
+                            ? "positive"
+                            : job.status === "failed"
+                              ? "negative"
+                              : "warning"
+                        }
+                      >
+                        {job.status}
+                      </Badge>
+                    </td>
+                    <td className="py-1.5">{formatCount(job.rowsNew)}</td>
+                    <td className="py-1.5">{formatCount(job.rowsDuplicate)}</td>
+                    <td className="py-1.5">
+                      {job.rowsInvalid > 0 ? <JobErrors job={job} /> : "0"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {pages > 1 && (
+            <nav
+              aria-label="Pages"
+              className="mt-3 flex items-center gap-3 text-sm"
+            >
+              {page > 1 && <Link to={`?page=${String(page - 1)}`}>Newer</Link>}
+              <span className="text-muted">
+                Page {page} of {pages}
+              </span>
+              {page < pages && (
+                <Link to={`?page=${String(page + 1)}`}>Older</Link>
+              )}
+            </nav>
+          )}
+        </>
+      )}
+    </Card>
+  );
+}
+
+export function ImportsPage() {
+  const inputId = useId();
+  const [file, setFile] = useState<File | null>(null);
+  const [preview, setPreview] = useState<ImportReport | null>(null);
+  const [done, setDone] = useState<ImportReport | null>(null);
+  const upload = useImportFile();
+  const tooLarge = file !== null && file.size > MAX_IMPORT_BYTES;
+
+  const check = () => {
+    if (!file || tooLarge) return;
+    setDone(null);
+    upload.mutate(
+      { file, dryRun: true },
+      {
+        onSuccess: (report) => {
+          setPreview(report);
+        },
+      },
+    );
+  };
+  const importIt = () => {
+    if (!file) return;
+    upload.mutate(
+      { file, dryRun: false },
+      {
+        onSuccess: (report) => {
+          setDone(report);
+          setPreview(null);
+          setFile(null);
+        },
+      },
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        title="Import feedback"
+        description={
+          <>
+            A UTF-8 CSV file with the columns <code>channel</code>,{" "}
+            <code>received_at</code> and <code>text</code>, and optionally{" "}
+            <code>external_id</code>, <code>product</code> and{" "}
+            <code>rating</code>. Rows already imported are skipped, so sending a
+            file twice is safe.
+          </>
+        }
+      />
+      <Card title="1. Choose a file and check it">
+        <form
+          className="space-y-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            check();
+          }}
+        >
+          <div className="space-y-1">
+            <label htmlFor={inputId} className="block text-sm font-medium">
+              CSV file
+            </label>
+            <input
+              id={inputId}
+              type="file"
+              accept=".csv,text/csv"
+              className={controlClass}
+              aria-describedby={`${inputId}-hint`}
+              aria-invalid={tooLarge || undefined}
+              onChange={(e) => {
+                setFile(e.target.files?.[0] ?? null);
+                // A different file: the earlier check says nothing about it.
+                setPreview(null);
+                setDone(null);
+                upload.reset();
+              }}
+            />
+            <p id={`${inputId}-hint`} className="text-xs text-muted">
+              At most {MAX_IMPORT_BYTES / MIB} MiB. Checking writes nothing.
+            </p>
+          </div>
+          {tooLarge && (
+            <Alert tone="error">
+              The file is {(file.size / MIB).toFixed(1)} MiB; at most{" "}
+              {MAX_IMPORT_BYTES / MIB} MiB can be imported. Split it into
+              smaller files.
+            </Alert>
+          )}
+          <Button
+            type="submit"
+            variant="primary"
+            disabled={!file || tooLarge || upload.isPending}
+          >
+            Check the file
+          </Button>
+        </form>
+      </Card>
+
+      {upload.isError && (
+        <Alert tone="error">
+          {message(upload.error, "The file could not be sent.")}
+        </Alert>
+      )}
+
+      {preview && file && (
+        <Card title="2. What the import would do">
+          <Counts report={preview} />
+          <RowErrors errors={preview.errors} />
+          <div className="mt-4 flex flex-wrap items-center gap-3">
+            <Button
+              variant="primary"
+              onClick={importIt}
+              disabled={upload.isPending || preview.rowsNew === 0}
+            >
+              Import {formatCount(preview.rowsNew)} new item
+              {preview.rowsNew === 1 ? "" : "s"}
+            </Button>
+            {preview.rowsNew === 0 && (
+              <span className="text-sm text-muted">
+                Nothing new in this file.
+              </span>
+            )}
+          </div>
+        </Card>
+      )}
+
+      {done && (
+        <Alert tone="success">
+          Imported: {formatCount(done.rowsNew)} new,{" "}
+          {formatCount(done.rowsDuplicate)} already there,{" "}
+          {formatCount(done.rowsInvalid)} invalid. The worker tags the new items
+          in the background.
+        </Alert>
+      )}
+
+      <ImportHistory />
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/admin/ReprocessPage.tsx`:
+
+```tsx
+import { useState } from "react";
+import { ApiError } from "../api/client";
+import type { ReprocessIn, ReprocessOut, TagVersion } from "../api/types";
+import { Alert } from "../ui/Alert";
+import { Button } from "../ui/Button";
+import { Card } from "../ui/Card";
+import { Checkbox } from "../ui/Checkbox";
+import { ConfirmDialog } from "../ui/ConfirmDialog";
+import { Field } from "../ui/Field";
+import { formatCount } from "../ui/format";
+import { Loading } from "../ui/Loading";
+import { PageHeader } from "../ui/PageHeader";
+import { useReprocess, useTagVersions } from "./queries";
+
+const ANY = "any";
+
+function versionKey(v: TagVersion): string {
+  return `${v.modelId}\u0000${v.promptVersion ?? ""}`;
+}
+
+const usd = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  maximumFractionDigits: 4,
+});
+
+function nextDay(day: string): string {
+  const date = new Date(`${day}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + 1);
+  return date.toISOString().slice(0, 10);
+}
+
+interface Choice {
+  version: string;
+  from: string;
+  to: string;
+  mismatch: boolean;
+  failedOnly: boolean;
+}
+
+function requestBody(
+  choice: Choice,
+  versions: TagVersion[],
+  confirm: boolean,
+): ReprocessIn {
+  const version = versions.find((v) => versionKey(v) === choice.version);
+  return {
+    // UTC days, the "to" day included: the API's "to" is exclusive.
+    from: choice.from ? `${choice.from}T00:00:00Z` : null,
+    to: choice.to ? `${nextDay(choice.to)}T00:00:00Z` : null,
+    channels: [],
+    products: [],
+    sentiments: [],
+    urgencies: [],
+    statuses: choice.failedOnly ? ["failed"] : [],
+    topics: [],
+    mismatch: choice.mismatch,
+    q: null,
+    modelIds: version ? [version.modelId] : [],
+    promptVersions: version?.promptVersion ? [version.promptVersion] : [],
+    confirm,
+  };
+}
+
+function Estimate({ plan }: { plan: ReprocessOut }) {
+  if (!plan.estimate) return null;
+  const e = plan.estimate;
+  return (
+    <p className="text-sm">
+      Estimated: {formatCount(e.calls)} model call{e.calls === 1 ? "" : "s"},{" "}
+      {formatCount(e.inputTokens)} input and {formatCount(e.outputTokens)}{" "}
+      output tokens, about <strong>{usd.format(e.costUsd)}</strong> with{" "}
+      <code>{e.modelId}</code>.
+    </p>
+  );
+}
+
+export function ReprocessPage() {
+  const versions = useTagVersions();
+  const reprocess = useReprocess();
+  const [choice, setChoice] = useState<Choice>({
+    version: ANY,
+    from: "",
+    to: "",
+    mismatch: false,
+    failedOnly: false,
+  });
+  const [plan, setPlan] = useState<ReprocessOut | null>(null);
+  const [result, setResult] = useState<ReprocessOut | null>(null);
+  const [confirming, setConfirming] = useState(false);
+
+  const change = (patch: Partial<Choice>) => {
+    setChoice((c) => ({ ...c, ...patch }));
+    // Another selection: the earlier count no longer applies.
+    setPlan(null);
+    reprocess.reset();
+  };
+  const list = versions.data ?? [];
+
+  const count = () => {
+    setResult(null);
+    reprocess.mutate(requestBody(choice, list, false), {
+      onSuccess: setPlan,
+    });
+  };
+  const run = () => {
+    reprocess.mutate(requestBody(choice, list, true), {
+      onSuccess: (out) => {
+        setResult(out);
+        setPlan(null);
+        setConfirming(false);
+      },
+      onError: () => {
+        setConfirming(false);
+      },
+    });
+  };
+  const tooMany = plan !== null && plan.count > plan.maxItems;
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        title="Reprocess"
+        description="Put tagged items back in the queue, for example after a prompt or model change. Items a person corrected are never taken: their tags stay as the person set them."
+      />
+
+      <Card title="1. Which items">
+        {versions.isPending && <Loading />}
+        {versions.isError && (
+          <Alert tone="error">The tag versions could not be loaded.</Alert>
+        )}
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            count();
+          }}
+        >
+          <fieldset>
+            <legend className="mb-2 text-sm font-medium">
+              Tagged by this model and prompt
+            </legend>
+            <table className="w-full text-left text-sm tabular-nums">
+              <thead className="text-xs text-muted">
+                <tr>
+                  <th scope="col" className="w-8 py-1">
+                    <span className="sr-only">Choose</span>
+                  </th>
+                  <th scope="col" className="py-1 font-medium">
+                    Model
+                  </th>
+                  <th scope="col" className="py-1 font-medium">
+                    Prompt
+                  </th>
+                  <th scope="col" className="py-1 font-medium">
+                    Items
+                  </th>
+                  <th scope="col" className="py-1 font-medium">
+                    Can be reprocessed
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr className="border-t border-line">
+                  <td className="py-1">
+                    <input
+                      type="radio"
+                      name="version"
+                      id="version-any"
+                      checked={choice.version === ANY}
+                      onChange={() => {
+                        change({ version: ANY });
+                      }}
+                    />
+                  </td>
+                  <td colSpan={4} className="py-1">
+                    <label htmlFor="version-any">Any version</label>
+                  </td>
+                </tr>
+                {list.map((v) => {
+                  const key = versionKey(v);
+                  const id = `version-${key.replace(/\W/g, "-")}`;
+                  return (
+                    <tr key={key} className="border-t border-line">
+                      <td className="py-1">
+                        <input
+                          type="radio"
+                          name="version"
+                          id={id}
+                          checked={choice.version === key}
+                          onChange={() => {
+                            change({ version: key });
+                          }}
+                        />
+                      </td>
+                      <td className="py-1">
+                        <label htmlFor={id}>
+                          <code>{v.modelId}</code>
+                        </label>
+                      </td>
+                      <td className="py-1">{v.promptVersion ?? "–"}</td>
+                      <td className="py-1">{formatCount(v.items)}</td>
+                      <td className="py-1">{formatCount(v.reprocessable)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </fieldset>
+          <div className="flex flex-wrap gap-3">
+            <Field
+              label="Received from"
+              hint="UTC day"
+              type="date"
+              className="w-44"
+              value={choice.from}
+              onChange={(e) => {
+                change({ from: e.target.value });
+              }}
+            />
+            <Field
+              label="Received to"
+              hint="UTC day, included"
+              type="date"
+              className="w-44"
+              value={choice.to}
+              onChange={(e) => {
+                change({ to: e.target.value });
+              }}
+            />
+          </div>
+          <div className="space-y-1">
+            <Checkbox
+              label="Only items whose stars and text disagree"
+              checked={choice.mismatch}
+              onChange={(e) => {
+                change({ mismatch: e.target.checked });
+              }}
+            />
+            <Checkbox
+              label="Only items the AI failed to tag"
+              checked={choice.failedOnly}
+              onChange={(e) => {
+                change({ failedOnly: e.target.checked });
+              }}
+            />
+          </div>
+          <Button
+            type="submit"
+            variant="primary"
+            disabled={reprocess.isPending}
+          >
+            Count the items and estimate the cost
+          </Button>
+        </form>
+      </Card>
+
+      {reprocess.isError && (
+        <Alert tone="error">
+          {reprocess.error instanceof ApiError
+            ? reprocess.error.message
+            : "The request failed."}
+        </Alert>
+      )}
+
+      {plan && (
+        <Card title="2. Check and confirm">
+          <div className="space-y-3">
+            <p className="text-sm">
+              <strong>{formatCount(plan.count)}</strong> item
+              {plan.count === 1 ? "" : "s"} would go back to the queue. Nothing
+              has changed yet.
+            </p>
+            <Estimate plan={plan} />
+            {tooMany && (
+              <Alert tone="warning">
+                At most {formatCount(plan.maxItems)} items can be reprocessed at
+                once. Narrow the selection.
+              </Alert>
+            )}
+            <Button
+              variant="danger"
+              disabled={plan.count === 0 || tooMany || reprocess.isPending}
+              onClick={() => {
+                setConfirming(true);
+              }}
+            >
+              Reprocess {formatCount(plan.count)} item
+              {plan.count === 1 ? "" : "s"}…
+            </Button>
+          </div>
+        </Card>
+      )}
+
+      {plan && (
+        <ConfirmDialog
+          open={confirming}
+          title="Reprocess these items?"
+          confirmLabel="Reprocess"
+          confirmVariant="danger"
+          busy={reprocess.isPending}
+          onConfirm={run}
+          onCancel={() => {
+            setConfirming(false);
+          }}
+        >
+          <p>
+            {formatCount(plan.count)} item{plan.count === 1 ? "" : "s"} go back
+            to the queue. The worker tags them again and replaces the AI's tags;
+            a person's corrections are never touched.
+          </p>
+          <Estimate plan={plan} />
+          <p>The count is taken again when you confirm.</p>
+        </ConfirmDialog>
+      )}
+
+      {result && (
+        <Alert tone="success">
+          {formatCount(result.count)} item{result.count === 1 ? "" : "s"} put
+          back in the queue. The worker tags them in the background.
+        </Alert>
+      )}
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/admin/UsersPage.tsx`:
+
+```tsx
+import { useState } from "react";
+import { ApiError } from "../api/client";
+import type { Role, User } from "../api/types";
+import { useSession } from "../auth/session";
+import { Alert } from "../ui/Alert";
+import { Badge } from "../ui/Badge";
+import { Button } from "../ui/Button";
+import { Card } from "../ui/Card";
+import { ConfirmDialog } from "../ui/ConfirmDialog";
+import { Field } from "../ui/Field";
+import { formatDateTime } from "../ui/format";
+import { Loading } from "../ui/Loading";
+import { PageHeader } from "../ui/PageHeader";
+import { RoleBadge } from "../ui/RoleBadge";
+import { Select } from "../ui/Select";
+import {
+  useCreateUser,
+  useResetPassword,
+  useUpdateUser,
+  useUsers,
+} from "./queries";
+
+const ROLE_OPTIONS = [
+  { value: "analyst", label: "Analyst" },
+  { value: "admin", label: "Admin" },
+] as const;
+
+function message(error: unknown, fallback: string): string {
+  return error instanceof ApiError ? error.message : fallback;
+}
+
+type Pending =
+  | { kind: "role"; user: User; role: Role }
+  | { kind: "active"; user: User; isActive: boolean }
+  | { kind: "password"; user: User };
+
+function NewUserForm() {
+  const create = useCreateUser();
+  const [username, setUsername] = useState("");
+  const [role, setRole] = useState<Role>("analyst");
+  const [password, setPassword] = useState("");
+  const [created, setCreated] = useState<string | null>(null);
+
+  return (
+    <Card title="New user">
+      <form
+        className="flex flex-wrap items-start gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          setCreated(null);
+          create.mutate(
+            { username, role, temporaryPassword: password },
+            {
+              onSuccess: (user) => {
+                setCreated(user.username);
+                setUsername("");
+                setPassword("");
+              },
+            },
+          );
+        }}
+      >
+        <Field
+          label="Username"
+          className="w-48"
+          autoComplete="off"
+          required
+          value={username}
+          onChange={(e) => {
+            setUsername(e.target.value);
+          }}
+        />
+        <Select
+          label="Role"
+          className="w-36"
+          options={ROLE_OPTIONS}
+          value={role}
+          onChange={(e) => {
+            setRole(e.target.value as Role);
+          }}
+        />
+        <Field
+          label="Temporary password"
+          hint="They must change it at the first login."
+          className="w-60"
+          type="password"
+          autoComplete="new-password"
+          required
+          value={password}
+          onChange={(e) => {
+            setPassword(e.target.value);
+          }}
+        />
+        <Button
+          type="submit"
+          variant="primary"
+          className="mt-6"
+          disabled={create.isPending}
+        >
+          Create
+        </Button>
+      </form>
+      {create.isError && (
+        <Alert tone="error" className="mt-3">
+          {message(create.error, "The user could not be created.")}
+        </Alert>
+      )}
+      {created && (
+        <Alert tone="success" className="mt-3">
+          {created} can log in now with the temporary password.
+        </Alert>
+      )}
+    </Card>
+  );
+}
+
+function StatusBadges({ user }: { user: User }) {
+  const locked =
+    user.lockedUntil !== null && new Date(user.lockedUntil) > new Date();
+  return (
+    <span className="flex flex-wrap gap-1">
+      {user.isActive ? (
+        <Badge tone="positive">Active</Badge>
+      ) : (
+        <Badge tone="negative">Disabled</Badge>
+      )}
+      {user.mustChangePassword && (
+        <Badge tone="warning">Temporary password</Badge>
+      )}
+      {locked && <Badge tone="warning">Locked for now</Badge>}
+    </span>
+  );
+}
+
+export function UsersPage() {
+  const session = useSession();
+  const me = session.data?.user.id;
+  const users = useUsers();
+  const update = useUpdateUser();
+  const reset = useResetPassword();
+  const [pending, setPending] = useState<Pending | null>(null);
+  const [temporary, setTemporary] = useState("");
+  const [done, setDone] = useState<string | null>(null);
+
+  const ask = (p: Pending) => {
+    update.reset();
+    reset.reset();
+    setDone(null);
+    setTemporary("");
+    setPending(p);
+  };
+  const close = () => {
+    setPending(null);
+  };
+  const confirm = () => {
+    if (!pending) return;
+    const name = pending.user.username;
+    if (pending.kind === "password") {
+      reset.mutate(
+        { id: pending.user.id, temporaryPassword: temporary },
+        {
+          onSuccess: () => {
+            setDone(
+              `${name} has a new temporary password and must change it at the next login.`,
+            );
+            close();
+          },
+        },
+      );
+      return;
+    }
+    const body =
+      pending.kind === "role"
+        ? { id: pending.user.id, role: pending.role }
+        : { id: pending.user.id, isActive: pending.isActive };
+    update.mutate(body, {
+      onSuccess: (user) => {
+        setDone(
+          pending.kind === "role"
+            ? `${name} is now ${user.role === "admin" ? "an admin" : "an analyst"}.`
+            : `${name} is ${user.isActive ? "enabled" : "disabled"}.`,
+        );
+        close();
+      },
+    });
+  };
+  const error = update.error ?? reset.error;
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        title="Users"
+        description="Analysts read, search, export and correct the feedback; admins also import, reprocess and manage the users."
+      />
+      <NewUserForm />
+      {done && <Alert tone="success">{done}</Alert>}
+      {error && !pending && (
+        <Alert tone="error">{message(error, "The change failed.")}</Alert>
+      )}
+      <Card title="All users">
+        {users.isPending && <Loading />}
+        {users.isError && (
+          <Alert tone="error">
+            {message(users.error, "The users could not be loaded.")}
+          </Alert>
+        )}
+        {users.data && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <caption className="sr-only">All users</caption>
+              <thead className="text-xs text-muted">
+                <tr>
+                  <th scope="col" className="py-1 font-medium">
+                    User
+                  </th>
+                  <th scope="col" className="py-1 font-medium">
+                    Role
+                  </th>
+                  <th scope="col" className="py-1 font-medium">
+                    Status
+                  </th>
+                  <th scope="col" className="py-1 font-medium">
+                    Last login
+                  </th>
+                  <th scope="col" className="py-1 font-medium">
+                    <span className="sr-only">Actions</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {users.data.map((user) => {
+                  const self = user.id === me;
+                  return (
+                    <tr
+                      key={user.id}
+                      className="border-t border-line align-top"
+                    >
+                      <th scope="row" className="py-2 font-medium">
+                        {user.username}
+                        {self && (
+                          <span className="ml-1 font-normal text-muted">
+                            (you)
+                          </span>
+                        )}
+                      </th>
+                      <td className="py-2">
+                        <RoleBadge role={user.role} />
+                      </td>
+                      <td className="py-2">
+                        <StatusBadges user={user} />
+                      </td>
+                      <td className="py-2 text-muted">
+                        {user.lastLoginAt
+                          ? formatDateTime(user.lastLoginAt)
+                          : "Never"}
+                      </td>
+                      <td className="py-2">
+                        {/* Nobody demotes or disables themselves: the
+                            server refuses it, so the buttons are not offered. */}
+                        <div className="flex flex-wrap justify-end gap-1">
+                          {!self && (
+                            <Button
+                              size="sm"
+                              aria-label={`Change ${user.username}'s role to ${user.role === "admin" ? "analyst" : "admin"}`}
+                              onClick={() => {
+                                ask({
+                                  kind: "role",
+                                  user,
+                                  role:
+                                    user.role === "admin" ? "analyst" : "admin",
+                                });
+                              }}
+                            >
+                              Make {user.role === "admin" ? "analyst" : "admin"}
+                            </Button>
+                          )}
+                          {!self && (
+                            <Button
+                              size="sm"
+                              aria-label={`${user.isActive ? "Disable" : "Enable"} ${user.username}`}
+                              onClick={() => {
+                                ask({
+                                  kind: "active",
+                                  user,
+                                  isActive: !user.isActive,
+                                });
+                              }}
+                            >
+                              {user.isActive ? "Disable" : "Enable"}
+                            </Button>
+                          )}
+                          <Button
+                            size="sm"
+                            aria-label={`Reset ${user.username}'s password`}
+                            onClick={() => {
+                              ask({ kind: "password", user });
+                            }}
+                          >
+                            Reset password
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <ConfirmDialog
+        open={pending !== null}
+        title={
+          pending?.kind === "password"
+            ? `Reset ${pending.user.username}'s password?`
+            : pending?.kind === "role"
+              ? `Make ${pending.user.username} ${pending.role === "admin" ? "an admin" : "an analyst"}?`
+              : pending?.kind === "active"
+                ? `${pending.isActive ? "Enable" : "Disable"} ${pending.user.username}?`
+                : ""
+        }
+        confirmLabel={
+          pending?.kind === "password"
+            ? "Set the temporary password"
+            : pending?.kind === "active" && !pending.isActive
+              ? "Disable"
+              : "Confirm"
+        }
+        confirmVariant={
+          pending?.kind === "active" && !pending.isActive ? "danger" : "primary"
+        }
+        busy={update.isPending || reset.isPending}
+        onConfirm={confirm}
+        onCancel={close}
+      >
+        {pending?.kind === "password" && (
+          <Field
+            label="Temporary password"
+            hint="Tell it to them; they must change it at the next login."
+            type="password"
+            autoComplete="new-password"
+            value={temporary}
+            onChange={(e) => {
+              setTemporary(e.target.value);
+            }}
+          />
+        )}
+        {pending?.kind === "active" && !pending.isActive && (
+          <p>They are logged out at once and cannot log in until enabled.</p>
+        )}
+        {pending?.kind === "role" && pending.role === "admin" && (
+          <p>Admins can import, reprocess and manage every user.</p>
+        )}
+        {pending?.kind === "role" && pending.role === "analyst" && (
+          <p>They lose the admin pages at their next request.</p>
+        )}
+        {pending?.kind === "active" && pending.isActive && (
+          <p>They can log in again with their password.</p>
+        )}
+        {error && pending && (
+          <Alert tone="error">{message(error, "The change failed.")}</Alert>
+        )}
+      </ConfirmDialog>
+    </div>
+  );
+}
+```

@@ -2,11 +2,23 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { NavLink, Outlet, useNavigate } from "react-router";
 import { api } from "../api/client";
 import { clearSession, useSession } from "../auth/session";
-import { Badge } from "../ui/Badge";
+import { RoleBadge } from "../ui/RoleBadge";
 import { Button } from "../ui/Button";
 import { cx } from "../ui/cx";
 
-const NAV = [{ to: "/feedback", label: "Feedback" }] as const;
+const NAV = [
+  { to: "/", label: "Dashboard", end: true },
+  { to: "/feedback", label: "Feedback", end: false },
+  { to: "/mismatch", label: "Mismatch", end: false },
+  { to: "/digests", label: "Digests", end: false },
+] as const;
+
+// Hidden from analysts; the pages check the role too, and the API answers 403.
+const ADMIN_NAV = [
+  { to: "/imports", label: "Import", end: false },
+  { to: "/reprocess", label: "Reprocess", end: false },
+  { to: "/users", label: "Users", end: false },
+] as const;
 
 function navClass({ isActive }: { isActive: boolean }) {
   return cx(
@@ -46,19 +58,34 @@ export function AppLayout() {
         <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-4 px-4 py-3">
           <span className="font-semibold">Feedback Insights</span>
           {user && !user.mustChangePassword && (
-            <nav aria-label="Main" className="flex gap-1">
-              {NAV.map((item) => (
-                <NavLink key={item.to} to={item.to} className={navClass}>
-                  {item.label}
-                </NavLink>
-              ))}
+            <nav aria-label="Main" className="flex flex-wrap gap-1">
+              {[...NAV, ...(user.role === "admin" ? ADMIN_NAV : [])].map(
+                (item) => (
+                  <NavLink
+                    key={item.to}
+                    to={item.to}
+                    end={item.end}
+                    className={navClass}
+                  >
+                    {item.label}
+                  </NavLink>
+                ),
+              )}
             </nav>
           )}
           <div className="ml-auto flex items-center gap-3 text-sm">
             {user && (
               <>
-                <span>
-                  {user.username} <Badge tone="plain">{user.role}</Badge>
+                {/* The name and the role look different on purpose: "admin
+                    admin" read as one name when both were plain words. */}
+                <span className="flex items-center gap-2">
+                  <span className="text-muted">
+                    Signed in as{" "}
+                    <strong className="font-semibold text-ink">
+                      {user.username}
+                    </strong>
+                  </span>
+                  <RoleBadge role={user.role} />
                 </span>
                 {!user.mustChangePassword && (
                   <NavLink to="/password" className={navClass}>

@@ -360,10 +360,32 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/stats": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Get Stats */
+    get: operations["get_stats_api_stats_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
   schemas: {
+    /**
+     * Bucket
+     * @enum {string}
+     */
+    Bucket: "auto" | "day" | "week";
     /**
      * Channel
      * @enum {string}
@@ -599,6 +621,21 @@ export interface components {
      * @enum {string}
      */
     ImportStatus: "running" | "done" | "failed";
+    /** KpisOut */
+    KpisOut: {
+      /** Total */
+      total: number;
+      /** Tagged */
+      tagged: number;
+      /** Negative */
+      negative: number;
+      /** Highurgency */
+      highUrgency: number;
+      /** Mismatch */
+      mismatch: number;
+      /** Humanreviewed */
+      humanReviewed: number;
+    };
     /** LoginIn */
     LoginIn: {
       /** Username */
@@ -710,6 +747,22 @@ export interface components {
      * @enum {string}
      */
     Sentiment: "negative" | "neutral" | "positive";
+    /** SentimentPointOut */
+    SentimentPointOut: {
+      /**
+       * Start
+       * Format: date
+       */
+      start: string;
+      /** Positive */
+      positive: number;
+      /** Neutral */
+      neutral: number;
+      /** Negative */
+      negative: number;
+      /** Untagged */
+      untagged: number;
+    };
     /** SessionOut */
     SessionOut: {
       user: components["schemas"]["UserOut"];
@@ -728,6 +781,15 @@ export interface components {
       | "sentimentScore"
       | "-sentimentScore"
       | "relevance";
+    /** StatsOut */
+    StatsOut: {
+      kpis: components["schemas"]["KpisOut"];
+      bucket: components["schemas"]["Bucket"];
+      /** Sentimentovertime */
+      sentimentOverTime: components["schemas"]["SentimentPointOut"][];
+      /** Topics */
+      topics: components["schemas"]["TopicCountOut"][];
+    };
     /**
      * Status
      * @enum {string}
@@ -772,6 +834,20 @@ export interface components {
       | "payment"
       | "warranty"
       | "app_website";
+    /** TopicCountOut */
+    TopicCountOut: {
+      code: components["schemas"]["TopicCode"];
+      /** Label */
+      label: string;
+      /** Count */
+      count: number;
+      /** Positive */
+      positive: number;
+      /** Neutral */
+      neutral: number;
+      /** Negative */
+      negative: number;
+    };
     /** TopicOut */
     TopicOut: {
       code: components["schemas"]["TopicCode"];
@@ -1498,6 +1574,56 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["DigestOut"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  get_stats_api_stats_get: {
+    parameters: {
+      query?: {
+        /** @description day, week, or auto (weeks past 90 days) */
+        bucket?: components["schemas"]["Bucket"];
+        /** @description received at or after (inclusive) */
+        from?: string | null;
+        /** @description received before (exclusive) */
+        to?: string | null;
+        channel?: components["schemas"]["Channel"][] | null;
+        product?: string[] | null;
+        sentiment?: components["schemas"]["Sentiment"][] | null;
+        urgency?: components["schemas"]["Urgency"][] | null;
+        status?: components["schemas"]["Status"][] | null;
+        /** @description any of these topics */
+        topic?: components["schemas"]["TopicCode"][] | null;
+        humanReviewed?: boolean | null;
+        /** @description stars and sentiment disagree */
+        mismatch?: boolean;
+        /** @description words in the text */
+        q?: string | null;
+        modelId?: string[] | null;
+        promptVersion?: string[] | null;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["StatsOut"];
         };
       };
       /** @description Validation Error */
