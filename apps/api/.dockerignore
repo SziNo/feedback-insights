@@ -12,3 +12,4 @@ tests
 Dockerfile
 alembic.ini
 sample-data
+openapi.json

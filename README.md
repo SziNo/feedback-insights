@@ -7,7 +7,9 @@ with SQL. It is not a chatbot.
 
 > **Status:** under construction. The backend is done: login and the two roles, the CSV import, the filtered list with
 > full-text search and the export, AI tagging through a queue and a worker (Amazon Bedrock), human corrections,
-> reprocessing and the weekly digest (A1–A7). The frontend (A8) comes next.
+> reprocessing and the weekly digest (A1–A7). The frontend's first half is here (A8a): the login with the password
+> change, the filtered and searchable list, the export, and an item's detail with the human correction. The dashboard
+> and the admin pages come in A8b.
 
 ## The data is generated
 
@@ -25,8 +27,9 @@ import → MySQL (status: new) → the worker's dispatcher → SQS (one message 
 ```
 
 The API never touches the queue: the worker's dispatcher sends a message for every new item (the `new` status is the
-outbox). The `bedrock` provider tags with a model on Amazon Bedrock (Amazon Nova Lite by default, EU inference profile); the
-frontend (A8) is still to come.
+outbox). The `bedrock` provider tags with a model on Amazon Bedrock (Amazon Nova Lite by default, EU inference profile). The
+frontend is a static React build that calls the API under relative `/api` paths, so one origin serves both (Vite's proxy
+locally, the gateway in A9, CloudFront on AWS).
 
 A person can correct an item's tags, and the AI never overwrites a correction. After a prompt or model change an admin
 puts the old version's items back for tagging (a dry run with a cost estimate first). A weekly `digest` command writes
@@ -39,7 +42,7 @@ AI-written digest, and that is deliberately postponed to the optional A10.
 | database | MySQL 9.7 LTS, FULLTEXT search                                                                |
 | queue    | Amazon SQS with a dead-letter queue; locally ElasticMQ                                        |
 | AI       | a swappable provider: `fake` (keyword-based, free, local) or `bedrock` (Amazon Nova Lite, EU) |
-| frontend | React, TypeScript, Vite, TanStack Query, a chart library                                      |
+| frontend | React 19, TypeScript, Vite, TanStack Query, React Router, Tailwind CSS v4                     |
 
 One container image runs as `api`, `worker`, `migrate` or `digest`. The app is built to run later on an EKS platform
 made from [`SziNo/eks-platform-template`](https://github.com/SziNo/eks-platform-template); the cloud setup (Terraform,
@@ -57,7 +60,7 @@ Kubernetes manifests, deploy) will live in a separate repository made from that 
 | A5    | the provider interface, the `fake` provider, masking, queue, worker, eval | done (A5a, A5b) |
 | A6    | the `bedrock` provider                                                    | done            |
 | A7    | human corrections, reprocessing, the weekly digest                        | done            |
-| A8    | the frontend                                                              |                 |
+| A8    | the frontend                                                              | A8a done        |
 | A9    | the full `docker compose`, Dependabot                                     |                 |
 | (A10) | optional: natural-language filter, an AI-written digest paragraph         |                 |
 
@@ -73,18 +76,28 @@ curl -s localhost:8081/metrics | grep worker_items_total   # the worker tags the
 docker compose run --rm migrate digest --week 2026-11-29 --weeks 78   # weekly digests for the sample's 18 months
 ```
 
+The frontend, against that API (until the gateway arrives in A9, Vite's dev server stands in for it and proxies `/api`):
+
+```bash
+cd apps/frontend
+npm ci
+npm run dev                  # http://localhost:5173, log in with the admin
+```
+
 How to run the API and the worker without Docker, the settings and the tests: [`apps/api/README.md`](apps/api/README.md).
+The frontend's structure and checks: [`apps/frontend/README.md`](apps/frontend/README.md).
 
 ## CI
 
-Every pull request runs three checks, which the `main` branch ruleset requires
+Every pull request runs four checks, which the `main` branch ruleset requires
 ([`.github/rulesets/main.json`](.github/rulesets/main.json)):
 
-| Check     | What                                                                                               |
-| --------- | -------------------------------------------------------------------------------------------------- |
-| `backend` | ruff, mypy (strict), pytest against MySQL 9.7 and ElasticMQ                                        |
-| `image`   | builds the image and smoke-tests the api and the worker (read-only, UID 10001, JSON logs, SIGTERM) |
-| `lint`    | actionlint, zizmor, Prettier                                                                       |
+| Check      | What                                                                                               |
+| ---------- | -------------------------------------------------------------------------------------------------- |
+| `backend`  | ruff, mypy (strict), pytest against MySQL 9.7 and ElasticMQ                                        |
+| `frontend` | ESLint, Prettier, TypeScript, Vitest, the build, and the API types against the OpenAPI document    |
+| `image`    | builds the image and smoke-tests the api and the worker (read-only, UID 10001, JSON logs, SIGTERM) |
+| `lint`     | actionlint, zizmor, Prettier                                                                       |
 
 ## Documentation
 

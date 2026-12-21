@@ -11100,3 +11100,2779 @@ def naive_utc(value: datetime | None) -> datetime | None:
         return value
     return value.astimezone(UTC).replace(tzinfo=None)
 ```
+
+---
+
+## Phase A8a: the frontend's frame, the login, the list, the detail with the correction
+
+A8 builds the frontend in two pull requests (Szino's choice). **A8a** is the frame and the analyst's daily work: the
+login with the password change, the list with filters, search and export, and an item's detail with the human
+correction. **A8b** adds the dashboard (with a new `GET /api/stats`), the mismatch view, the digests, the import, the
+reprocessing and the user management. The gateway that serves the build next to the API stays in A9; until then Vite's
+dev server proxies `/api` to the compose api.
+
+### What was built
+
+- **`apps/frontend/`:** React 19, TypeScript (strict), Vite 8, TanStack Query 5, React Router 8 (library mode),
+  Tailwind CSS v4 through its Vite plugin.
+- **Four pages:** `/login`, `/password`, `/feedback` (the list) and `/feedback/:id` (the detail and the correction
+  form), behind a route guard; a header with the navigation, the user and the logout.
+- **`src/api/client.ts`:** the one place that calls the backend: relative `/api` paths, the CSRF header, the error
+  format turned into `ApiError`, and the session events (ended, temporary password, stale CSRF token).
+- **`src/ui/`:** small parts on native elements (Button, Field, Select, Checkbox, Fieldset, Badge, Card, Alert,
+  PageHeader, Loading), so pages never repeat class lists (Szino's addition).
+- **The API types are generated** from a committed OpenAPI snapshot: `apps/api/openapi.json`, written by
+  `python -m feedback_insights.openapi_doc` and checked by a backend test; `npm run gen:api` turns it into
+  `src/api/schema.ts`.
+- **A `frontend` CI job** (lint, types, tests, build, and the generated types against the snapshot), and the job
+  added to `.github/rulesets/main.json`.
+
+### Why: the decisions
+
+**Before the plan (Szino)**
+
+- **Two pull requests**, split as above.
+- **Tailwind CSS v4 with the Vite plugin:** the previous project used plain CSS, so the portfolio gets more variety, and
+  it is faster to build with. **Rejected:** plain CSS or CSS modules (done before); a component library such as Radix
+  or shadcn-style components (many dependencies and generated code to review).
+- **Native elements wherever possible** (`button`, `select`, `label`, `fieldset`, `details`, `dialog` in A8b), a
+  visible focus ring, the whole app usable with the keyboard; **repeated class lists go into small components.**
+- **The dashboard's numbers come from a new backend endpoint** (A8b), not from the digests (no filters, weeks only,
+  empty before the `digest` command ran).
+
+**The stack**
+
+- **React Router 8, library mode** (`createBrowserRouter`, the routes as objects). **Rejected:** TanStack Router (typed
+  search parameters, but one more framework; the list's URL handling is one small, tested module, `filters.ts`).
+- **No global store:** server data lives in TanStack Query's cache, the list's filters in the URL, form input in the
+  component. There is nothing left for Redux or Zustand to hold.
+- **TypeScript 5.9, not the newest 7.1:** typescript-eslint supports TypeScript below 6.1 and openapi-typescript only
+  5.x; npm would refuse the combination. 5.9 is the last release of the JavaScript-based compiler and satisfies every
+  tool. When the tools support TypeScript 7, it is a version bump.
+- **ESLint 10 with `eslint-plugin-jsx-a11y-x`:** the original `eslint-plugin-jsx-a11y` accepts ESLint 9 at most, and
+  npm marks ESLint 9 deprecated. The `-x` plugin is the eslint-community's maintained fork (about 0.8 million
+  downloads a week), with the same rules. **Rejected:** ESLint 9 (deprecated); forcing the old plugin onto ESLint 10
+  with an npm `overrides` entry (untested combination). `eslint-plugin-react` was left out for the same reason; its one
+  rule we wanted, "no `dangerouslySetInnerHTML`", is an ESLint `no-restricted-syntax` rule instead.
+
+**Talking to the backend**
+
+- **The types come from the backend's OpenAPI document.** A hand-written copy of the API's shapes drifts silently; the
+  generated one cannot: a backend test fails when `openapi.json` no longer matches the code, and the frontend job
+  fails when the types generated from it differ from the committed `schema.ts`. **Rejected:** generating in CI from
+  the running backend (the frontend job would need Python, uv and a database); hand-written types.
+- **The enum values also exist as runtime lists** (`vocabulary.ts`, for checking the URL), with a type check that
+  fails the build when the backend adds a value the lists lack.
+- **One `fetch` wrapper, no axios.** It sends `credentials: "same-origin"`, adds `X-CSRF-Token` to every request but
+  GET/HEAD/OPTIONS, and turns `{"error": {code, message, requestId}}` into an `ApiError`, so a page can tell
+  `csrf_failed` from `forbidden`. A proxy's HTML error page becomes `http_error`.
+- **The session is the `["me"]` query; the CSRF token lives in memory only.** `localStorage` would be readable by any
+  injected script; a reloaded page simply gets the token back from `/api/auth/me`. The session cookie stays HttpOnly:
+  no frontend code can read it.
+- **Three session events, handled in one place:** `not_authenticated` (the session expired or the user was disabled)
+  clears the cache and the guard sends the user to the login, with the current page as `next`; `password_change_required`
+  re-reads the session, and the guard sends the user to `/password`; `csrf_failed` re-reads the session and retries the
+  request **exactly once** (the token changes when the password is changed in another tab; the compose run below
+  showed the old token refused with 403 after a change). A wrong login is `invalid_credentials`, not an ended session.
+- **`next` after the login is checked:** only a path of this app. `//evil.example` and `/\evil.example` are read by a
+  browser as another site (an open redirect), so they become `/`.
+
+**The list**
+
+- **The filters live in the URL,** with the API's own names (`channel=email&channel=chat`): a filtered list can be
+  bookmarked and shared, and the back button and a reload keep it. **Rejected:** component state (lost on reload, not
+  linkable). The URL is user input, so `parseFilters` drops unknown values, impossible days (`2026-02-31`) and bad page
+  numbers instead of letting the API answer 422; `relevance` without a search falls back to the default order, which
+  the API would refuse.
+- **Days are UTC days, labelled so,** as the digest counts weeks and the dashboard (A8b) will count days. The filter's
+  "to" day is included; the API's `to` is exclusive, so the next midnight is sent. **Rejected:** the reader's local
+  days (the dashboard's SQL buckets would not match the filter).
+- **Any change but paging starts again at page 1:** page 7 of the old filter may not exist in the new one.
+- **The search applies itself 400 ms after the last key** (one request, not one per letter; a test counts them), and
+  Enter applies it at once. The hint says how the backend searches: every word must appear, a word's start is enough.
+  The API's own message is shown for a search it refuses.
+- **The export is a plain link** to `/api/feedback/export.csv` with the same filters: a GET with the session cookie,
+  so the browser streams the file to disk however large it is. **Rejected:** `fetch` and a Blob (the whole file in
+  memory).
+- **Paging links, not buttons:** they are navigation, and they work with the URL like everything else.
+
+**The detail and the correction**
+
+- **The form sends the whole tag set** (the API's `PUT`), from radios and checkboxes; a fourth topic cannot be ticked
+  (the API allows three); saving needs a sentiment and an urgency, so a `failed` item can be tagged by hand. The answer
+  is the item as stored and goes straight into the cache; the history and the list are read again.
+- **The page says what a correction means:** the item is reviewed by a person from then on, and the AI never changes
+  it, not even in a reprocessing.
+- **A customer's text is only ever rendered as text.** React escapes it; the lint rule forbids the one way around that;
+  a test renders `<img onerror=...>` and finds no image.
+
+**Accessibility**
+
+- Native controls, every field with its `<label>` (the hint and the error tied to it with `aria-describedby`), checkbox
+  groups as `<fieldset>`/`<legend>`, the multiple-choice filters inside `<details>` (Enter or Space opens them; a group
+  with a choice starts open). A global `:focus-visible` ring that no component removes, and a "Skip to content" link as
+  the first Tab stop. Errors are `role="alert"`, loading lines `role="status"`. Stars are text with a label ("4 of 5
+  stars"); a badge's colour is never the only signal.
+- **A test uses the keyboard alone** from the login to a saved correction: Tab to the fields, Enter to log in, Tab to an
+  item and Enter, Tab to "Correct", the arrows in the sentiment radios, Space for a topic, Enter to save.
+
+**Tests**
+
+- **Vitest, Testing Library and MSW:** MSW answers at the `fetch` level, so the real client (headers, error parsing,
+  retries) runs in every page test. An unmocked request fails the test (MSW 3 calls the option `onUnhandledFrame`; a
+  test proves the setting works). **Rejected:** mocking `fetch` by hand (the client would be skipped).
+- **The page tests render the real routes** (`renderApp(path)`: the app's routes in a memory router, a fresh cache).
+
+**Smaller decisions**
+
+- **CI job without a cache,** as the backend job, and `package-manager-cache: false` set explicitly, so a later
+  `packageManager` field cannot switch it on.
+- **`openapi.json` is in the api's `.dockerignore`:** the image does not need it.
+- **Source maps are built:** the code is public, and a stack trace from a browser can then be read.
+- **The Tailwind class sorting is a Prettier plugin for the code files only** (an `overrides` entry in
+  `apps/frontend/.prettierrc.json`): the repository-wide Prettier check of Markdown and YAML (the `lint` job, without
+  the frontend's `node_modules`) also reads that file for the frontend's README, and failed to load the plugin when it
+  applied to every file.
+
+### How it works
+
+```text
+browser ──/feedback?channel=chat──▶ Vite (A8) / gateway (A9) / CloudFront ──▶ index.html, JS
+        ──/api/...  cookie + X-CSRF-Token──────────────────────────────────▶ FastAPI
+
+RequireAuth ── ["me"] = null ──▶ /login?next=…   (login → storeSession → navigate(next))
+            ── mustChangePassword ──▶ /password    (POST /auth/password → new session, new token)
+
+URL ──parseFilters──▶ filters ──apiQuery──▶ GET /api/feedback?…&page=…&pageSize=25
+                         └──filtersToParams──▶ URL (on every change, page back to 1)
+```
+
+```ts
+// client.ts: a stale token is refreshed once, never in a loop
+if (error?.code === "csrf_failed") {
+  const token = await hooks.refreshCsrfToken();
+  if (token) {
+    setCsrfToken(token);
+    response = await send(path, options);
+    error = response.ok ? null : await toApiError(response);
+  }
+}
+```
+
+### Results
+
+- **Frontend tests:** 55 in 7 files, about 2 seconds: the client 13, the filters 12, the login and the session 13,
+  the list 8, the detail 6, the keyboard 2, the unhandled-request check 1.
+- **Backend tests:** 503 (501 in A7; new: the OpenAPI snapshot and "every route under `/api` or a probe"), about 55
+  seconds against MySQL 9.7 and ElasticMQ.
+- **Mutations:** each of these broke at least one test: no CSRF header; the API's `to` not moved to the next day; a
+  fourth topic allowed; `//` allowed in `next`; the forced password change removed; the page not reset on a filter
+  change. One more, the CSRF retry turned into a loop, was caught only by a hang: the test runner never finished
+  (stopped by a timeout). See the log.
+- **Checks:** ESLint and Prettier clean; `tsc` clean; the build in about 0.2 seconds (2.2 with `tsc`): JavaScript
+  379 kB (119 kB gzip), CSS 18 kB (4.4 kB gzip). Generating the types again changes nothing. Backend: ruff, ruff format
+  and mypy (strict, 107 files) clean. actionlint clean; zizmor clean (locally `--offline`). Prettier clean. Image
+  340 MB (unchanged), smoke test passed.
+- **Compose, through Vite's proxy** (a separate project name and throwaway local passwords): the page served; `/me`
+  401 before the login; the login set the cookie with `path=/api`, HttpOnly, not Secure (local only); a filtered list,
+  a search (408 items for "battery") and the export answered; a `PUT` without the CSRF header got 403 `csrf_failed`,
+  with it the item came back reviewed and the added topic as `human`. A new analyst with a temporary password got
+  `password_change_required` from the list, changed the password, and then saw 4,000 items; the token from before the
+  change was refused (403). **Not done:** a click-through in a real browser, since no browser tool was available in
+  this session; the pages were checked by the tests (jsdom) and the API path by curl.
+
+### The code, with its comments
+
+The tests are not copied here; they are in `apps/frontend/src/**/*.test.ts(x)` and `src/test/`, and each test's name
+says what it proves. **Generated files are not shown** (Szino's rule): `apps/api/openapi.json` (written by
+`uv run python -m feedback_insights.openapi_doc`), `apps/frontend/src/api/schema.ts` (`npm run gen:api`, from that
+file) and `apps/frontend/package-lock.json` (`npm install`). Small parts that only arrange markup (`ui/Card.tsx`,
+`ui/PageHeader.tsx`, `ui/Loading.tsx`, `ui/cx.ts`, `ui/format.ts`, `layout/NotFound.tsx`, `feedback/Pagination.tsx`,
+`feedback/FeedbackRow.tsx`) are in the repository only.
+
+`apps/api/src/feedback_insights/openapi_doc.py`:
+
+```python
+"""Writes the API's OpenAPI document to `apps/api/openapi.json`.
+
+The frontend generates its TypeScript types from that file (`npm run gen:api`),
+so the two sides cannot drift apart silently: a test fails when the committed
+file no longer matches the code, and the frontend CI fails when the types no
+longer match the file.
+
+    uv run python -m feedback_insights.openapi_doc        # rewrite the file
+"""
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from pydantic import SecretStr
+
+from feedback_insights.app import create_app
+from feedback_insights.settings import Settings
+
+SNAPSHOT = Path(__file__).resolve().parents[2] / "openapi.json"
+
+
+def openapi_document() -> dict[str, Any]:
+    # The document depends only on the routes, never on the configuration:
+    # placeholder values, and no database is touched (the engine is made only
+    # when the app starts serving).
+    settings = Settings(
+        db_host="openapi.invalid",
+        db_name="unused",
+        db_user="unused",
+        db_password=SecretStr("unused"),
+    )
+    return create_app(settings).openapi()
+
+
+def render() -> str:
+    # Indented and with a final newline, so a change reads as a normal diff.
+    return json.dumps(openapi_document(), indent=2, ensure_ascii=False) + "\n"
+
+
+def main() -> None:
+    SNAPSHOT.write_text(render(), encoding="utf-8")
+    print(f"wrote {SNAPSHOT}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+`apps/frontend/package.json`:
+
+```json
+{
+  "name": "feedback-insights-frontend",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "lint": "eslint . --max-warnings 0 && prettier --check .",
+    "format": "prettier --write .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "gen:api": "openapi-typescript ../api/openapi.json --output src/api/schema.ts && prettier --write src/api/schema.ts"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "5.108.9",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-router": "8.5.5"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@tailwindcss/vite": "4.3.5",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/jest-dom": "8.0.0",
+    "@testing-library/react": "16.3.3",
+    "@testing-library/user-event": "14.6.15",
+    "@types/node": "24.19.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "eslint": "10.17.0",
+    "eslint-plugin-jsx-a11y-x": "0.2.1",
+    "eslint-plugin-react-hooks": "7.1.1",
+    "globals": "17.15.0",
+    "jsdom": "31.3.0",
+    "msw": "3.0.13",
+    "openapi-typescript": "7.13.0",
+    "prettier": "3.10.3",
+    "prettier-plugin-tailwindcss": "0.8.1",
+    "tailwindcss": "4.3.5",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.76.0",
+    "vite": "8.4.5",
+    "vitest": "5.1.2"
+  }
+}
+```
+
+`apps/frontend/vite.config.ts`:
+
+```ts
+/// <reference types="vitest/config" />
+import tailwindcss from "@tailwindcss/vite";
+import react from "@vitejs/plugin-react";
+import { defineConfig } from "vite";
+
+export default defineConfig({
+  plugins: [react(), tailwindcss()],
+  server: {
+    // The browser talks to one origin, as it will through the gateway (A9) and
+    // CloudFront later: the session cookie (path /api, SameSite=Lax) and the
+    // relative /api paths then work unchanged. The api runs in compose.
+    proxy: {
+      "/api": "http://127.0.0.1:8080",
+    },
+  },
+  build: {
+    // Source maps help a reviewer read a stack trace; the code is public anyway.
+    sourcemap: true,
+  },
+  test: {
+    environment: "jsdom",
+    setupFiles: ["./src/test/setup.ts"],
+    // Each test file starts with fresh mocks: no request handler leaks over.
+    restoreMocks: true,
+  },
+});
+```
+
+`apps/frontend/eslint.config.js`:
+
+```js
+import js from "@eslint/js";
+import jsxA11y from "eslint-plugin-jsx-a11y-x";
+import reactHooks from "eslint-plugin-react-hooks";
+import globals from "globals";
+import tseslint from "typescript-eslint";
+
+export default tseslint.config(
+  { ignores: ["dist", "coverage", "src/api/schema.ts"] },
+  js.configs.recommended,
+  ...tseslint.configs.strictTypeChecked,
+  ...tseslint.configs.stylisticTypeChecked,
+  {
+    languageOptions: {
+      globals: globals.browser,
+      parserOptions: {
+        projectService: true,
+        tsconfigRootDir: import.meta.dirname,
+        ecmaFeatures: { jsx: true },
+      },
+    },
+    plugins: {
+      "react-hooks": reactHooks,
+      "jsx-a11y-x": jsxA11y,
+    },
+    rules: {
+      ...reactHooks.configs.recommended.rules,
+      ...jsxA11y.configs.strict.rules,
+      // Customer texts are untrusted input. React escapes everything it
+      // renders, so the one way to inject markup is this prop: never allowed.
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "JSXAttribute[name.name='dangerouslySetInnerHTML']",
+          message: "Never render raw HTML: feedback texts come from customers.",
+        },
+      ],
+      // Numbers in template strings are common and harmless ("Page 2 of 7").
+      "@typescript-eslint/restrict-template-expressions": [
+        "error",
+        { allowNumber: true },
+      ],
+    },
+  },
+  {
+    files: ["eslint.config.js"],
+    ...tseslint.configs.disableTypeChecked,
+  },
+);
+```
+
+`apps/frontend/src/index.css`:
+
+```css
+@import "tailwindcss";
+
+/*
+ * The design tokens. Components use these names (bg-surface, text-muted,
+ * ring-focus...), never raw colours, so a change of palette happens here.
+ * Text colours meet WCAG AA (4.5:1) on both surfaces.
+ */
+@theme {
+  --font-sans:
+    "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+
+  --color-canvas: #f6f7f9;
+  --color-surface: #ffffff;
+  --color-line: #dfe3e8;
+  --color-ink: #17202b;
+  --color-muted: #586374;
+
+  --color-accent: #1d4ed8;
+  --color-accent-strong: #1e40af;
+  --color-accent-soft: #e8eefc;
+  --color-focus: #2563eb;
+
+  --color-danger: #b42318;
+  --color-danger-soft: #fdecea;
+  --color-warning: #8a5a00;
+  --color-warning-soft: #fff4d6;
+  --color-success: #17663a;
+  --color-success-soft: #e6f4ea;
+
+  /* The tags. Sentiment and urgency keep one colour each across every page. */
+  --color-negative: #b42318;
+  --color-negative-soft: #fdecea;
+  --color-neutral: #475467;
+  --color-neutral-soft: #eef0f3;
+  --color-positive: #17663a;
+  --color-positive-soft: #e6f4ea;
+}
+
+@layer base {
+  html {
+    @apply bg-canvas text-ink antialiased;
+  }
+
+  /*
+   * A visible focus ring for every focusable element, for keyboard users,
+   * shown only when the browser decides focus should be visible (Tab, not a
+   * mouse click). Components may draw their own; nothing may remove it.
+   */
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-focus;
+  }
+}
+```
+
+`apps/frontend/src/main.tsx`:
+
+```tsx
+import { QueryClientProvider } from "@tanstack/react-query";
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import { createBrowserRouter, RouterProvider } from "react-router";
+import { createQueryClient } from "./app/queryClient";
+import { routes } from "./app/routes";
+import { connectClient } from "./auth/session";
+import "./index.css";
+
+const queryClient = createQueryClient();
+connectClient(queryClient);
+const router = createBrowserRouter(routes);
+
+const root = document.getElementById("root");
+if (!root) throw new Error("index.html has no #root element");
+
+createRoot(root).render(
+  <StrictMode>
+    <QueryClientProvider client={queryClient}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>
+  </StrictMode>,
+);
+```
+
+`apps/frontend/src/app/routes.tsx`:
+
+```tsx
+import { Navigate, type RouteObject } from "react-router";
+import { LoginPage } from "../auth/LoginPage";
+import { PasswordPage } from "../auth/PasswordPage";
+import { PASSWORD_PATH, RequireAuth } from "../auth/RequireAuth";
+import { FeedbackDetailPage } from "../feedback/FeedbackDetailPage";
+import { FeedbackListPage } from "../feedback/FeedbackListPage";
+import { AppLayout } from "../layout/AppLayout";
+import { NotFound } from "../layout/NotFound";
+
+/** The routes, shared by the browser router and the tests' memory router. */
+export const routes: RouteObject[] = [
+  { path: "/login", element: <LoginPage /> },
+  {
+    element: <RequireAuth />,
+    children: [
+      {
+        element: <AppLayout />,
+        children: [
+          // The dashboard takes the start page in A8b.
+          { index: true, element: <Navigate to="/feedback" replace /> },
+          { path: PASSWORD_PATH, element: <PasswordPage /> },
+          { path: "/feedback", element: <FeedbackListPage /> },
+          { path: "/feedback/:id", element: <FeedbackDetailPage /> },
+          { path: "*", element: <NotFound /> },
+        ],
+      },
+    ],
+  },
+];
+```
+
+`apps/frontend/src/app/queryClient.ts`:
+
+```ts
+import { QueryClient } from "@tanstack/react-query";
+import { ApiError } from "../api/client";
+
+export function createQueryClient(): QueryClient {
+  return new QueryClient({
+    defaultOptions: {
+      queries: {
+        // A 4xx will not change on a retry (not found, forbidden, bad filter);
+        // a network error or a 5xx might, once.
+        retry: (failures, error) =>
+          !(error instanceof ApiError && error.status < 500) && failures < 1,
+        staleTime: 30_000,
+        refetchOnWindowFocus: false,
+      },
+      mutations: { retry: false },
+    },
+  });
+}
+```
+
+`apps/frontend/src/api/client.ts`:
+
+```ts
+/**
+ * The one place that talks to the backend.
+ *
+ * - Relative /api paths: the same origin through Vite's proxy, the gateway and
+ *   CloudFront, so the session cookie (HttpOnly, path /api) is sent by the
+ *   browser and never touched by this code.
+ * - The CSRF token is kept in memory only (localStorage would be readable by
+ *   any injected script); a reloaded page gets it back from /api/auth/me.
+ * - Every error becomes an ApiError with the backend's code, so a page can
+ *   react to "csrf_failed" differently from "forbidden".
+ */
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly requestId: string | null;
+  /** Seconds, from a 429's Retry-After header. */
+  readonly retryAfter: number | null;
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    requestId: string | null = null,
+    retryAfter: number | null = null,
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.requestId = requestId;
+    this.retryAfter = retryAfter;
+  }
+}
+
+export interface ClientHooks {
+  /** The session ended (expired, logged out elsewhere, user disabled). */
+  onUnauthenticated: () => void;
+  /** The user still has a temporary password. */
+  onPasswordChangeRequired: () => void;
+  /** Reads the session again and returns its CSRF token (null: logged out). */
+  refreshCsrfToken: () => Promise<string | null>;
+}
+
+const noHooks: ClientHooks = {
+  onUnauthenticated: () => undefined,
+  onPasswordChangeRequired: () => undefined,
+  refreshCsrfToken: () => Promise.resolve(null),
+};
+
+let csrfToken: string | null = null;
+let hooks: ClientHooks = noHooks;
+
+export function setCsrfToken(token: string | null): void {
+  csrfToken = token;
+}
+
+export function configureClient(next: ClientHooks): void {
+  hooks = next;
+}
+
+export type QueryValue = string | number | boolean | null | undefined;
+
+/** Repeated keys for lists (channel=email&channel=chat), as FastAPI reads them. */
+export function toQuery(
+  params: Record<string, QueryValue | readonly QueryValue[]>,
+): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    const values: readonly QueryValue[] = Array.isArray(value)
+      ? value
+      : [value as QueryValue];
+    for (const v of values) {
+      if (v !== null && v !== undefined && v !== "")
+        search.append(key, String(v));
+    }
+  }
+  const text = search.toString();
+  return text ? `?${text}` : "";
+}
+
+export interface RequestOptions {
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  /** Sent as JSON. */
+  json?: unknown;
+  /** Sent as it is, e.g. a CSV file, with its own content type. */
+  body?: Blob | string;
+  contentType?: string;
+  signal?: AbortSignal | undefined;
+}
+
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+async function toApiError(response: Response): Promise<ApiError> {
+  const retryAfter = Number(response.headers.get("Retry-After")) || null;
+  try {
+    const data = (await response.json()) as {
+      error?: { code?: string; message?: string; requestId?: string | null };
+    };
+    if (data.error?.code) {
+      return new ApiError(
+        response.status,
+        data.error.code,
+        data.error.message ?? response.statusText,
+        data.error.requestId ?? null,
+        retryAfter,
+      );
+    }
+  } catch {
+    // Not our JSON (e.g. a proxy's HTML error page): fall through.
+  }
+  return new ApiError(
+    response.status,
+    "http_error",
+    `The server answered ${response.status} ${response.statusText}.`.trim(),
+    null,
+    retryAfter,
+  );
+}
+
+async function send(path: string, options: RequestOptions): Promise<Response> {
+  const method = options.method ?? "GET";
+  const headers = new Headers({ Accept: "application/json" });
+  let body: BodyInit | undefined;
+  if (options.json !== undefined) {
+    headers.set("Content-Type", "application/json");
+    body = JSON.stringify(options.json);
+  } else if (options.body !== undefined) {
+    if (options.contentType) headers.set("Content-Type", options.contentType);
+    body = options.body;
+  }
+  if (!SAFE_METHODS.has(method) && csrfToken)
+    headers.set("X-CSRF-Token", csrfToken);
+  return fetch(`/api${path}`, {
+    method,
+    headers,
+    body: body ?? null,
+    credentials: "same-origin",
+    signal: options.signal ?? null,
+  });
+}
+
+/** Calls the API and returns its JSON (undefined for 204). Throws ApiError. */
+export async function api<T>(
+  path: string,
+  options: RequestOptions = {},
+): Promise<T> {
+  let response = await send(path, options);
+  let error = response.ok ? null : await toApiError(response);
+
+  // The token may be stale: the password was changed in another tab, which
+  // starts a new session. Read the session again and retry exactly once.
+  if (error?.code === "csrf_failed") {
+    const token = await hooks.refreshCsrfToken();
+    if (token) {
+      setCsrfToken(token);
+      response = await send(path, options);
+      error = response.ok ? null : await toApiError(response);
+    }
+  }
+
+  if (error) {
+    if (error.code === "not_authenticated") hooks.onUnauthenticated();
+    if (error.code === "password_change_required")
+      hooks.onPasswordChangeRequired();
+    throw error;
+  }
+  if (response.status === 204) return undefined as T;
+  return (await response.json()) as T;
+}
+```
+
+`apps/frontend/src/api/types.ts`:
+
+```ts
+/**
+ * Short names for the API's shapes. They all come from schema.ts, which is
+ * generated from the backend's OpenAPI document (npm run gen:api): nothing here
+ * is written by hand, so the frontend cannot drift from the real API.
+ */
+import type { components } from "./schema";
+
+type Schemas = components["schemas"];
+
+export type Channel = Schemas["Channel"];
+export type Sentiment = Schemas["Sentiment"];
+export type Urgency = Schemas["Urgency"];
+export type Status = Schemas["Status"];
+export type TopicCode = Schemas["TopicCode"];
+export type SortKey = Schemas["SortKey"];
+export type Role = Schemas["Role"];
+
+export type SessionOut = Schemas["SessionOut"];
+export type User = Schemas["UserOut"];
+export type FeedbackItem = Schemas["FeedbackItemOut"];
+export type FeedbackPage = Schemas["FeedbackPage"];
+export type FeedbackDetail = Schemas["FeedbackDetailOut"];
+export type FeedbackTopic = Schemas["FeedbackTopicOut"];
+export type Topic = Schemas["TopicOut"];
+export type Correction = Schemas["CorrectionOut"];
+export type TagsIn = Schemas["TagsIn"];
+```
+
+`apps/frontend/src/api/vocabulary.ts`:
+
+```ts
+/**
+ * The enum values as runtime lists (the URL's filters are checked against them)
+ * and their labels. The type checks below fail the build when the backend adds
+ * or removes a value and these lists were not updated.
+ */
+import type {
+  Channel,
+  Sentiment,
+  SortKey,
+  Status,
+  TopicCode,
+  Urgency,
+} from "./types";
+
+/** Compiles only when the list holds every member of the union. */
+type Exhaustive<Union, List extends readonly Union[]> =
+  Exclude<Union, List[number]> extends never ? List : never;
+
+function exhaustive<Union>() {
+  return <const List extends readonly Union[]>(
+    list: List & Exhaustive<Union, List>,
+  ): List => list;
+}
+
+export const CHANNELS = exhaustive<Channel>()([
+  "email",
+  "app_review",
+  "survey",
+  "chat",
+]);
+export const SENTIMENTS = exhaustive<Sentiment>()([
+  "negative",
+  "neutral",
+  "positive",
+]);
+export const URGENCIES = exhaustive<Urgency>()(["low", "medium", "high"]);
+export const STATUSES = exhaustive<Status>()([
+  "new",
+  "queued",
+  "processing",
+  "done",
+  "failed",
+]);
+export const TOPIC_CODES = exhaustive<TopicCode>()([
+  "delivery",
+  "price",
+  "quality",
+  "battery",
+  "customer_service",
+  "returns",
+  "usability",
+  "payment",
+  "warranty",
+  "app_website",
+]);
+export const SORT_KEYS = exhaustive<SortKey>()([
+  "-receivedAt",
+  "receivedAt",
+  "-rating",
+  "rating",
+  "sentimentScore",
+  "-sentimentScore",
+  "relevance",
+]);
+
+export const CHANNEL_LABELS: Record<Channel, string> = {
+  email: "E-mail",
+  app_review: "App review",
+  survey: "Survey",
+  chat: "Chat",
+};
+export const SENTIMENT_LABELS: Record<Sentiment, string> = {
+  negative: "Negative",
+  neutral: "Neutral",
+  positive: "Positive",
+};
+export const URGENCY_LABELS: Record<Urgency, string> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+};
+export const STATUS_LABELS: Record<Status, string> = {
+  new: "New",
+  queued: "Queued",
+  processing: "Processing",
+  done: "Tagged",
+  failed: "Failed",
+};
+export const SORT_LABELS: Record<SortKey, string> = {
+  "-receivedAt": "Newest first",
+  receivedAt: "Oldest first",
+  "-rating": "Most stars first",
+  rating: "Fewest stars first",
+  sentimentScore: "Most negative first",
+  "-sentimentScore": "Most positive first",
+  relevance: "Best match",
+};
+
+/** The AI and a person may give at most this many topics (ai/schema.py). */
+export const MAX_TOPICS = 3;
+```
+
+`apps/frontend/src/auth/session.ts`:
+
+```ts
+/**
+ * The session as the frontend sees it: the ["me"] query is the one source of
+ * truth for who is logged in. null means "not logged in".
+ */
+import { useQuery, type QueryClient } from "@tanstack/react-query";
+import { api, ApiError, configureClient, setCsrfToken } from "../api/client";
+import type { SessionOut } from "../api/types";
+
+export const SESSION_KEY = ["me"] as const;
+
+export async function fetchSession(): Promise<SessionOut | null> {
+  try {
+    const session = await api<SessionOut>("/auth/me");
+    setCsrfToken(session.csrfToken);
+    return session;
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 401) {
+      setCsrfToken(null);
+      return null;
+    }
+    throw error;
+  }
+}
+
+export function useSession() {
+  return useQuery({
+    queryKey: SESSION_KEY,
+    queryFn: fetchSession,
+    // Changed only by a login, a logout, a password change, or an API answer
+    // that says the session ended: never refetched on a timer.
+    staleTime: Infinity,
+    retry: false,
+  });
+}
+
+/** Stores a session a login or a password change returned. */
+export function storeSession(
+  queryClient: QueryClient,
+  session: SessionOut,
+): void {
+  setCsrfToken(session.csrfToken);
+  queryClient.setQueryData(SESSION_KEY, session);
+}
+
+/** Forgets the session and every piece of data read with it. */
+export function clearSession(queryClient: QueryClient): void {
+  setCsrfToken(null);
+  queryClient.removeQueries({
+    predicate: (q) => q.queryKey[0] !== SESSION_KEY[0],
+  });
+  queryClient.setQueryData(SESSION_KEY, null);
+}
+
+/** Connects the API client's session events to the query cache. */
+export function connectClient(queryClient: QueryClient): void {
+  configureClient({
+    // RequireAuth sees null and sends the user to the login page.
+    onUnauthenticated: () => {
+      clearSession(queryClient);
+    },
+    // The session now says mustChangePassword; RequireAuth redirects.
+    onPasswordChangeRequired: () => {
+      void queryClient.invalidateQueries({ queryKey: SESSION_KEY });
+    },
+    refreshCsrfToken: async () => {
+      const session = await queryClient.query({
+        queryKey: SESSION_KEY,
+        queryFn: fetchSession,
+        staleTime: 0,
+      });
+      return session?.csrfToken ?? null;
+    },
+  });
+}
+
+/**
+ * Where to go after the login: only a path of this app. "//evil.example" or
+ * "/\evil.example" would be read by the browser as another site.
+ */
+export function safeNext(next: string | null): string {
+  if (!next?.startsWith("/") || next.startsWith("//") || next.startsWith("/\\"))
+    return "/";
+  return next;
+}
+```
+
+`apps/frontend/src/auth/RequireAuth.tsx`:
+
+```tsx
+import { Navigate, Outlet, useLocation } from "react-router";
+import { Alert } from "../ui/Alert";
+import { Loading } from "../ui/Loading";
+import { useSession } from "./session";
+
+export const PASSWORD_PATH = "/password";
+
+/**
+ * The gate in front of every page but the login. The backend checks every
+ * request anyway; this only spares the user pages that would answer 401/403.
+ */
+export function RequireAuth() {
+  const session = useSession();
+  const location = useLocation();
+
+  if (session.isPending) return <Loading label="Checking your session…" />;
+  if (session.isError) {
+    return (
+      <div className="mx-auto max-w-md p-8">
+        <Alert tone="error">
+          The server cannot be reached. Please try again in a moment.
+        </Alert>
+      </div>
+    );
+  }
+  if (session.data === null) {
+    const next = location.pathname + location.search;
+    return <Navigate to={`/login?next=${encodeURIComponent(next)}`} replace />;
+  }
+  // A temporary password must be replaced before anything else (the backend
+  // refuses every other call with password_change_required).
+  if (
+    session.data.user.mustChangePassword &&
+    location.pathname !== PASSWORD_PATH
+  ) {
+    return <Navigate to={PASSWORD_PATH} replace />;
+  }
+  return <Outlet />;
+}
+```
+
+`apps/frontend/src/auth/LoginPage.tsx`:
+
+```tsx
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useState, type SubmitEvent } from "react";
+import { Navigate, useNavigate, useSearchParams } from "react-router";
+import { api, ApiError } from "../api/client";
+import type { SessionOut } from "../api/types";
+import { Alert } from "../ui/Alert";
+import { Button } from "../ui/Button";
+import { Field } from "../ui/Field";
+import { Loading } from "../ui/Loading";
+import { safeNext, storeSession, useSession } from "./session";
+
+function loginError(error: Error): string {
+  if (error instanceof ApiError && error.code === "too_many_attempts") {
+    const minutes = Math.max(1, Math.ceil((error.retryAfter ?? 60) / 60));
+    return `Too many failed logins. Please try again in ${minutes} minute${minutes === 1 ? "" : "s"}.`;
+  }
+  // The backend's message is the same for a wrong name and a wrong password.
+  return error.message;
+}
+
+export function LoginPage() {
+  const session = useSession();
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const next = safeNext(params.get("next"));
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+
+  const login = useMutation({
+    mutationFn: () =>
+      api<SessionOut>("/auth/login", {
+        method: "POST",
+        json: { username, password },
+      }),
+    onSuccess: (result) => {
+      storeSession(queryClient, result);
+      // RequireAuth sends a temporary password to the change page first.
+      void navigate(next, { replace: true });
+    },
+  });
+
+  if (session.isPending) return <Loading />;
+  if (session.data) return <Navigate to={next} replace />;
+
+  function submit(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    login.mutate();
+  }
+
+  return (
+    <main className="flex min-h-screen items-center justify-center p-4">
+      <div className="w-full max-w-sm rounded-lg border border-line bg-surface p-8 shadow-sm">
+        <h1 className="text-xl font-semibold">Feedback Insights</h1>
+        <p className="mt-1 mb-6 text-sm text-muted">
+          Sign in with the account your admin gave you.
+        </p>
+        <form onSubmit={submit} className="space-y-4" noValidate>
+          {login.isError && (
+            <Alert tone="error">{loginError(login.error)}</Alert>
+          )}
+          <Field
+            label="Username"
+            name="username"
+            autoComplete="username"
+            required
+            value={username}
+            onChange={(e) => {
+              setUsername(e.target.value);
+            }}
+          />
+          <Field
+            label="Password"
+            name="password"
+            type="password"
+            autoComplete="current-password"
+            required
+            value={password}
+            onChange={(e) => {
+              setPassword(e.target.value);
+            }}
+          />
+          <Button
+            type="submit"
+            variant="primary"
+            className="w-full"
+            disabled={login.isPending || !username || !password}
+          >
+            {login.isPending ? "Signing in…" : "Sign in"}
+          </Button>
+        </form>
+      </div>
+    </main>
+  );
+}
+```
+
+`apps/frontend/src/auth/PasswordPage.tsx`:
+
+```tsx
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useState, type SubmitEvent } from "react";
+import { useNavigate } from "react-router";
+import { api } from "../api/client";
+import type { SessionOut } from "../api/types";
+import { Alert } from "../ui/Alert";
+import { Button } from "../ui/Button";
+import { Card } from "../ui/Card";
+import { Field } from "../ui/Field";
+import { PageHeader } from "../ui/PageHeader";
+import { storeSession, useSession } from "./session";
+
+/**
+ * Changing one's own password; required after a temporary one. The password
+ * policy lives in the backend alone: its message is shown as it is, so the two
+ * sides can never disagree about the rules.
+ */
+export function PasswordPage() {
+  const session = useSession();
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const required = session.data?.user.mustChangePassword ?? false;
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [done, setDone] = useState(false);
+  const mismatch = confirm !== "" && confirm !== next;
+
+  const change = useMutation({
+    mutationFn: () =>
+      api<SessionOut>("/auth/password", {
+        method: "POST",
+        json: { currentPassword: current, newPassword: next },
+      }),
+    onSuccess: (result) => {
+      // A new session with a new CSRF token: every other browser was logged out.
+      storeSession(queryClient, result);
+      setCurrent("");
+      setNext("");
+      setConfirm("");
+      if (required) void navigate("/", { replace: true });
+      else setDone(true);
+    },
+  });
+
+  function submit(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (mismatch) return;
+    setDone(false);
+    change.mutate();
+  }
+
+  return (
+    <div className="mx-auto max-w-md">
+      <PageHeader
+        title="Change password"
+        description={
+          required
+            ? "Your password is temporary. Choose your own before you continue."
+            : "Every other browser where you are logged in will be logged out."
+        }
+      />
+      <Card>
+        <form onSubmit={submit} className="space-y-4" noValidate>
+          {change.isError && <Alert tone="error">{change.error.message}</Alert>}
+          {done && <Alert tone="success">Your password was changed.</Alert>}
+          <Field
+            label="Current password"
+            type="password"
+            autoComplete="current-password"
+            required
+            value={current}
+            onChange={(e) => {
+              setCurrent(e.target.value);
+            }}
+          />
+          <Field
+            label="New password"
+            type="password"
+            autoComplete="new-password"
+            required
+            value={next}
+            onChange={(e) => {
+              setNext(e.target.value);
+            }}
+          />
+          <Field
+            label="New password again"
+            type="password"
+            autoComplete="new-password"
+            required
+            value={confirm}
+            error={mismatch ? "The two new passwords differ." : undefined}
+            onChange={(e) => {
+              setConfirm(e.target.value);
+            }}
+          />
+          <Button
+            type="submit"
+            variant="primary"
+            disabled={change.isPending || !current || !next || mismatch}
+          >
+            {change.isPending ? "Saving…" : "Change password"}
+          </Button>
+        </form>
+      </Card>
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/layout/AppLayout.tsx`:
+
+```tsx
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { NavLink, Outlet, useNavigate } from "react-router";
+import { api } from "../api/client";
+import { clearSession, useSession } from "../auth/session";
+import { Badge } from "../ui/Badge";
+import { Button } from "../ui/Button";
+import { cx } from "../ui/cx";
+
+const NAV = [{ to: "/feedback", label: "Feedback" }] as const;
+
+function navClass({ isActive }: { isActive: boolean }) {
+  return cx(
+    "rounded-md px-3 py-1.5 text-sm font-medium",
+    isActive
+      ? "bg-accent-soft text-accent-strong"
+      : "text-muted hover:text-ink",
+  );
+}
+
+export function AppLayout() {
+  const session = useSession();
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const user = session.data?.user;
+
+  const logout = useMutation({
+    mutationFn: () => api("/auth/logout", { method: "POST" }),
+    // Forget the session locally even if the server could not be reached:
+    // the user asked to leave.
+    onSettled: () => {
+      clearSession(queryClient);
+      void navigate("/login", { replace: true });
+    },
+  });
+
+  return (
+    <div className="min-h-screen">
+      {/* The first Tab stop: keyboard users skip the navigation. */}
+      <a
+        href="#main"
+        className="sr-only rounded-md bg-surface px-3 py-2 focus:not-sr-only focus:absolute focus:top-2 focus:left-2"
+      >
+        Skip to content
+      </a>
+      <header className="border-b border-line bg-surface">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-4 px-4 py-3">
+          <span className="font-semibold">Feedback Insights</span>
+          {user && !user.mustChangePassword && (
+            <nav aria-label="Main" className="flex gap-1">
+              {NAV.map((item) => (
+                <NavLink key={item.to} to={item.to} className={navClass}>
+                  {item.label}
+                </NavLink>
+              ))}
+            </nav>
+          )}
+          <div className="ml-auto flex items-center gap-3 text-sm">
+            {user && (
+              <>
+                <span>
+                  {user.username} <Badge tone="plain">{user.role}</Badge>
+                </span>
+                {!user.mustChangePassword && (
+                  <NavLink to="/password" className={navClass}>
+                    Password
+                  </NavLink>
+                )}
+              </>
+            )}
+            <Button
+              size="sm"
+              onClick={() => {
+                logout.mutate();
+              }}
+              disabled={logout.isPending}
+            >
+              Log out
+            </Button>
+          </div>
+        </div>
+      </header>
+      <main
+        id="main"
+        tabIndex={-1}
+        className="mx-auto max-w-7xl px-4 py-6 focus:outline-none"
+      >
+        <Outlet />
+      </main>
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/feedback/filters.ts`:
+
+```ts
+/**
+ * The list's filters live in the URL: a filtered list can be bookmarked and
+ * shared, and the back button and a reload keep it. This module turns the URL
+ * into filters (checking every value: a URL is user input) and the filters
+ * into the URL and into the API's query.
+ */
+import { toQuery } from "../api/client";
+import type {
+  Channel,
+  Sentiment,
+  SortKey,
+  Status,
+  TopicCode,
+  Urgency,
+} from "../api/types";
+import {
+  CHANNELS,
+  SENTIMENTS,
+  SORT_KEYS,
+  STATUSES,
+  TOPIC_CODES,
+  URGENCIES,
+} from "../api/vocabulary";
+
+export const PAGE_SIZE = 25;
+export const DEFAULT_SORT: SortKey = "-receivedAt";
+
+export interface FeedbackFilters {
+  /** UTC days, YYYY-MM-DD; `to` is inclusive here (the API's is exclusive). */
+  from: string | null;
+  to: string | null;
+  channel: Channel[];
+  product: string[];
+  sentiment: Sentiment[];
+  urgency: Urgency[];
+  status: Status[];
+  topic: TopicCode[];
+  humanReviewed: boolean | null;
+  mismatch: boolean;
+  q: string;
+  sort: SortKey;
+  page: number;
+}
+
+export const EMPTY_FILTERS: FeedbackFilters = {
+  from: null,
+  to: null,
+  channel: [],
+  product: [],
+  sentiment: [],
+  urgency: [],
+  status: [],
+  topic: [],
+  humanReviewed: null,
+  mismatch: false,
+  q: "",
+  sort: DEFAULT_SORT,
+  page: 1,
+};
+
+/** The list filters a person can set (not the paging and the order). */
+export type ListKey =
+  "channel" | "product" | "sentiment" | "urgency" | "status" | "topic";
+
+const MAX_SEARCH = 200; // the API's limit
+const MAX_PRODUCT = 100;
+
+function oneOf<T extends string>(allowed: readonly T[], values: string[]): T[] {
+  const set = new Set<string>(allowed);
+  // Unknown values are dropped, duplicates too: a hand-edited URL must never
+  // turn into a 422 from the API.
+  return [...new Set(values)].filter((v): v is T => set.has(v));
+}
+
+export function isUtcDay(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  // "2026-02-31" parses to 3 March: compare back to catch it.
+  return !Number.isNaN(date.getTime()) && date.toISOString().startsWith(value);
+}
+
+function day(value: string | null): string | null {
+  return value !== null && isUtcDay(value) ? value : null;
+}
+
+function nextDay(value: string): string {
+  const date = new Date(`${value}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + 1);
+  return date.toISOString().slice(0, 10);
+}
+
+export function parseFilters(params: URLSearchParams): FeedbackFilters {
+  const q = (params.get("q") ?? "").slice(0, MAX_SEARCH);
+  const sortParam = params.get("sort") ?? "";
+  let sort = oneOf(SORT_KEYS, [sortParam])[0] ?? DEFAULT_SORT;
+  // The API refuses "relevance" without a search.
+  if (sort === "relevance" && !q.trim()) sort = DEFAULT_SORT;
+  const page = Number.parseInt(params.get("page") ?? "1", 10);
+  const reviewed = params.get("humanReviewed");
+  return {
+    from: day(params.get("from")),
+    to: day(params.get("to")),
+    channel: oneOf(CHANNELS, params.getAll("channel")),
+    product: [...new Set(params.getAll("product"))].filter(
+      (p) => p !== "" && p.length <= MAX_PRODUCT,
+    ),
+    sentiment: oneOf(SENTIMENTS, params.getAll("sentiment")),
+    urgency: oneOf(URGENCIES, params.getAll("urgency")),
+    status: oneOf(STATUSES, params.getAll("status")),
+    topic: oneOf(TOPIC_CODES, params.getAll("topic")),
+    humanReviewed:
+      reviewed === "true" ? true : reviewed === "false" ? false : null,
+    mismatch: params.get("mismatch") === "true",
+    q,
+    sort,
+    page: Number.isFinite(page) && page >= 1 ? page : 1,
+  };
+}
+
+/** The URL's query: only what differs from the defaults, so links stay short. */
+export function filtersToParams(f: FeedbackFilters): URLSearchParams {
+  return new URLSearchParams(
+    toQuery({
+      from: f.from,
+      to: f.to,
+      channel: f.channel,
+      product: f.product,
+      sentiment: f.sentiment,
+      urgency: f.urgency,
+      status: f.status,
+      topic: f.topic,
+      humanReviewed: f.humanReviewed,
+      mismatch: f.mismatch || null,
+      q: f.q.trim(),
+      sort: f.sort === DEFAULT_SORT ? null : f.sort,
+      page: f.page === 1 ? null : f.page,
+    }),
+  );
+}
+
+/**
+ * The API's query for these filters. A day picked in the filter is a UTC day,
+ * as the digest and the dashboard count them; the API's `to` is exclusive, so
+ * the day after the last one is sent.
+ */
+export function apiQuery(f: FeedbackFilters, paging = true): string {
+  return toQuery({
+    from: f.from ? `${f.from}T00:00:00Z` : null,
+    to: f.to ? `${nextDay(f.to)}T00:00:00Z` : null,
+    channel: f.channel,
+    product: f.product,
+    sentiment: f.sentiment,
+    urgency: f.urgency,
+    status: f.status,
+    topic: f.topic,
+    humanReviewed: f.humanReviewed,
+    mismatch: f.mismatch || null,
+    q: f.q.trim(),
+    sort: f.sort,
+    page: paging ? f.page : null,
+    pageSize: paging ? PAGE_SIZE : null,
+  });
+}
+
+/** How many filters are set (paging, order and search not counted). */
+export function activeFilterCount(f: FeedbackFilters): number {
+  const lists: ListKey[] = [
+    "channel",
+    "product",
+    "sentiment",
+    "urgency",
+    "status",
+    "topic",
+  ];
+  return (
+    lists.reduce((n, key) => n + (f[key].length > 0 ? 1 : 0), 0) +
+    (f.from ? 1 : 0) +
+    (f.to ? 1 : 0) +
+    (f.humanReviewed === null ? 0 : 1) +
+    (f.mismatch ? 1 : 0)
+  );
+}
+```
+
+`apps/frontend/src/feedback/queries.ts`:
+
+```ts
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { api } from "../api/client";
+import type {
+  Correction,
+  FeedbackDetail,
+  FeedbackPage,
+  TagsIn,
+  Topic,
+  TopicCode,
+} from "../api/types";
+import { apiQuery, type FeedbackFilters } from "./filters";
+
+export const feedbackKeys = {
+  all: ["feedback"] as const,
+  list: (query: string) => ["feedback", "list", query] as const,
+  item: (id: number) => ["feedback", "item", id] as const,
+  corrections: (id: number) => ["feedback", "corrections", id] as const,
+};
+
+export function useFeedbackList(filters: FeedbackFilters) {
+  const query = apiQuery(filters);
+  return useQuery({
+    queryKey: feedbackKeys.list(query),
+    queryFn: ({ signal }) => api<FeedbackPage>(`/feedback${query}`, { signal }),
+    // The old page stays on screen while the next one loads: no flicker.
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useFeedbackItem(id: number) {
+  return useQuery({
+    queryKey: feedbackKeys.item(id),
+    queryFn: ({ signal }) => api<FeedbackDetail>(`/feedback/${id}`, { signal }),
+  });
+}
+
+export function useCorrections(id: number) {
+  return useQuery({
+    queryKey: feedbackKeys.corrections(id),
+    queryFn: ({ signal }) =>
+      api<Correction[]>(`/feedback/${id}/corrections`, { signal }),
+  });
+}
+
+export function useCorrectTags(id: number) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (tags: TagsIn) =>
+      api<FeedbackDetail>(`/feedback/${id}/tags`, {
+        method: "PUT",
+        json: tags,
+      }),
+    onSuccess: (item) => {
+      // The answer is the item as stored: no second request for it.
+      queryClient.setQueryData(feedbackKeys.item(id), item);
+      void queryClient.invalidateQueries({
+        queryKey: feedbackKeys.corrections(id),
+      });
+      void queryClient.invalidateQueries({ queryKey: ["feedback", "list"] });
+    },
+  });
+}
+
+/** The fixed topic list, with the labels people read. Never changes at run time. */
+export function useTopics() {
+  return useQuery({
+    queryKey: ["topics"],
+    queryFn: () => api<Topic[]>("/topics"),
+    staleTime: Infinity,
+  });
+}
+
+export function useTopicLabels(): (code: TopicCode) => string {
+  const topics = useTopics();
+  const labels = new Map(topics.data?.map((t) => [t.code, t.label]));
+  return (code) => labels.get(code) ?? code;
+}
+
+export function useProducts() {
+  return useQuery({
+    queryKey: ["products"],
+    queryFn: () => api<string[]>("/products"),
+    staleTime: 5 * 60_000,
+  });
+}
+```
+
+`apps/frontend/src/feedback/FeedbackListPage.tsx`:
+
+```tsx
+import { useCallback } from "react";
+import { useLocation, useSearchParams } from "react-router";
+import { ApiError } from "../api/client";
+import { SORT_KEYS, SORT_LABELS } from "../api/vocabulary";
+import { Alert } from "../ui/Alert";
+import { buttonClass } from "../ui/Button";
+import { formatCount } from "../ui/format";
+import { Loading } from "../ui/Loading";
+import { PageHeader } from "../ui/PageHeader";
+import { Select } from "../ui/Select";
+import { FeedbackRow } from "./FeedbackRow";
+import { FilterPanel } from "./FilterPanel";
+import {
+  apiQuery,
+  filtersToParams,
+  PAGE_SIZE,
+  parseFilters,
+  type FeedbackFilters,
+} from "./filters";
+import { Pagination } from "./Pagination";
+import { useFeedbackList } from "./queries";
+import { SearchBox } from "./SearchBox";
+
+export function FeedbackListPage() {
+  const [params, setParams] = useSearchParams();
+  const location = useLocation();
+  const filters = parseFilters(params);
+  const list = useFeedbackList(filters);
+
+  // Any change but paging starts again at page 1: page 7 of the old filter
+  // may not exist in the new one.
+  const change = useCallback(
+    (patch: Partial<FeedbackFilters>) => {
+      setParams((current) =>
+        filtersToParams({ ...parseFilters(current), page: 1, ...patch }),
+      );
+    },
+    [setParams],
+  );
+  const search = useCallback(
+    (q: string) => {
+      change(
+        q.trim()
+          ? { q }
+          : {
+              q: "",
+              sort: filters.sort === "relevance" ? "-receivedAt" : filters.sort,
+            },
+      );
+    },
+    [change, filters.sort],
+  );
+
+  const sortOptions = SORT_KEYS.filter(
+    (key) => key !== "relevance" || filters.q.trim(),
+  ).map((key) => ({ value: key, label: SORT_LABELS[key] }));
+  const hrefFor = (page: number) =>
+    `?${filtersToParams({ ...filters, page }).toString()}`;
+  const exportHref = `/api/feedback/export.csv${apiQuery(filters, false)}`;
+
+  return (
+    <div>
+      <PageHeader
+        title="Feedback"
+        description={
+          list.data
+            ? `${formatCount(list.data.total)} item${list.data.total === 1 ? "" : "s"} match.`
+            : "Every imported item, with the AI's tags."
+        }
+        actions={
+          // A plain link: a GET with the session cookie, so the browser
+          // downloads the file itself, however large.
+          <a href={exportHref} className={buttonClass("secondary")} download>
+            Export CSV
+          </a>
+        }
+      />
+      <div className="grid gap-6 lg:grid-cols-[16rem_1fr]">
+        <FilterPanel filters={filters} onChange={change} />
+        <div className="min-w-0">
+          <div className="mb-4 flex flex-wrap items-end gap-3">
+            <SearchBox value={filters.q} onSearch={search} />
+            <Select
+              label="Order"
+              className="mb-5 w-48"
+              options={sortOptions}
+              value={filters.sort}
+              onChange={(e) => {
+                change({ sort: e.target.value as FeedbackFilters["sort"] });
+              }}
+            />
+          </div>
+          {list.isPending && <Loading />}
+          {list.isError && (
+            <Alert tone="error">
+              {list.error instanceof ApiError
+                ? list.error.message
+                : "The list could not be loaded."}
+            </Alert>
+          )}
+          {list.data?.items.length === 0 && (
+            <Alert>No feedback matches these filters.</Alert>
+          )}
+          {list.data && list.data.items.length > 0 && (
+            <>
+              <ol
+                aria-label="Feedback items"
+                aria-busy={list.isFetching}
+                className="space-y-3"
+              >
+                {list.data.items.map((item) => (
+                  <FeedbackRow
+                    key={item.id}
+                    item={item}
+                    listSearch={location.search}
+                  />
+                ))}
+              </ol>
+              <Pagination
+                page={filters.page}
+                pageSize={PAGE_SIZE}
+                total={list.data.total}
+                hrefFor={hrefFor}
+              />
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/feedback/FilterPanel.tsx`:
+
+```tsx
+import type { TopicCode } from "../api/types";
+import {
+  CHANNEL_LABELS,
+  CHANNELS,
+  SENTIMENT_LABELS,
+  SENTIMENTS,
+  STATUS_LABELS,
+  STATUSES,
+  TOPIC_CODES,
+  URGENCIES,
+  URGENCY_LABELS,
+} from "../api/vocabulary";
+import { Button } from "../ui/Button";
+import { Checkbox } from "../ui/Checkbox";
+import { Field } from "../ui/Field";
+import { Fieldset } from "../ui/Fieldset";
+import { Select } from "../ui/Select";
+import {
+  activeFilterCount,
+  EMPTY_FILTERS,
+  type FeedbackFilters,
+} from "./filters";
+import { useProducts, useTopicLabels } from "./queries";
+
+type Change = (patch: Partial<FeedbackFilters>) => void;
+
+/**
+ * One multiple-choice filter: a native <details> (Enter or Space opens it)
+ * around a <fieldset> of checkboxes. Open by default when something is chosen,
+ * so a set filter is never hidden.
+ */
+function ChoiceGroup<T extends string>({
+  legend,
+  options,
+  selected,
+  label,
+  onChange,
+}: {
+  legend: string;
+  options: readonly T[];
+  selected: readonly T[];
+  label: (value: T) => string;
+  onChange: (next: T[]) => void;
+}) {
+  return (
+    <details
+      open={selected.length > 0}
+      className="group border-b border-line py-2"
+    >
+      <summary className="cursor-pointer rounded-sm py-1 text-sm font-medium">
+        {legend}
+        {selected.length > 0 && (
+          <span className="text-muted"> ({selected.length})</span>
+        )}
+      </summary>
+      <Fieldset
+        legend={<span className="sr-only">{legend}</span>}
+        className="mt-2 pl-1"
+      >
+        {options.map((option) => (
+          <Checkbox
+            key={option}
+            label={label(option)}
+            checked={selected.includes(option)}
+            onChange={(e) => {
+              onChange(
+                e.target.checked
+                  ? [...selected, option]
+                  : selected.filter((v) => v !== option),
+              );
+            }}
+          />
+        ))}
+      </Fieldset>
+    </details>
+  );
+}
+
+const REVIEWED_OPTIONS = [
+  { value: "", label: "Any" },
+  { value: "true", label: "Reviewed by a person" },
+  { value: "false", label: "Not reviewed" },
+] as const;
+
+export function FilterPanel({
+  filters,
+  onChange,
+}: {
+  filters: FeedbackFilters;
+  onChange: Change;
+}) {
+  const products = useProducts();
+  const topicLabel = useTopicLabels();
+  const count = activeFilterCount(filters);
+
+  return (
+    <aside aria-label="Filters" className="space-y-1">
+      <div className="flex items-center justify-between pb-2">
+        <h2 className="text-sm font-semibold">
+          Filters{count > 0 && ` (${count})`}
+        </h2>
+        {count > 0 && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              const { q, sort } = filters;
+              onChange({ ...EMPTY_FILTERS, q, sort });
+            }}
+          >
+            Clear
+          </Button>
+        )}
+      </div>
+
+      <div className="grid grid-cols-2 gap-2 border-b border-line pb-3">
+        <Field
+          label="From"
+          hint="UTC day"
+          type="date"
+          value={filters.from ?? ""}
+          onChange={(e) => {
+            onChange({ from: e.target.value || null });
+          }}
+        />
+        <Field
+          label="To"
+          hint="UTC day, included"
+          type="date"
+          value={filters.to ?? ""}
+          onChange={(e) => {
+            onChange({ to: e.target.value || null });
+          }}
+        />
+      </div>
+
+      <ChoiceGroup
+        legend="Sentiment"
+        options={SENTIMENTS}
+        selected={filters.sentiment}
+        label={(v) => SENTIMENT_LABELS[v]}
+        onChange={(sentiment) => {
+          onChange({ sentiment });
+        }}
+      />
+      <ChoiceGroup
+        legend="Urgency"
+        options={URGENCIES}
+        selected={filters.urgency}
+        label={(v) => URGENCY_LABELS[v]}
+        onChange={(urgency) => {
+          onChange({ urgency });
+        }}
+      />
+      <ChoiceGroup<TopicCode>
+        legend="Topic"
+        options={TOPIC_CODES}
+        selected={filters.topic}
+        label={topicLabel}
+        onChange={(topic) => {
+          onChange({ topic });
+        }}
+      />
+      <ChoiceGroup
+        legend="Channel"
+        options={CHANNELS}
+        selected={filters.channel}
+        label={(v) => CHANNEL_LABELS[v]}
+        onChange={(channel) => {
+          onChange({ channel });
+        }}
+      />
+      <ChoiceGroup
+        legend="Product"
+        options={products.data ?? []}
+        selected={filters.product}
+        label={(v) => v}
+        onChange={(product) => {
+          onChange({ product });
+        }}
+      />
+      <ChoiceGroup
+        legend="Status"
+        options={STATUSES}
+        selected={filters.status}
+        label={(v) => STATUS_LABELS[v]}
+        onChange={(status) => {
+          onChange({ status });
+        }}
+      />
+
+      <div className="space-y-3 pt-3">
+        <Select
+          label="Human review"
+          options={REVIEWED_OPTIONS}
+          value={
+            filters.humanReviewed === null ? "" : String(filters.humanReviewed)
+          }
+          onChange={(e) => {
+            const v = e.target.value;
+            onChange({ humanReviewed: v === "" ? null : v === "true" });
+          }}
+        />
+        <Checkbox
+          label="Stars and sentiment disagree"
+          checked={filters.mismatch}
+          onChange={(e) => {
+            onChange({ mismatch: e.target.checked });
+          }}
+        />
+      </div>
+    </aside>
+  );
+}
+```
+
+`apps/frontend/src/feedback/SearchBox.tsx`:
+
+```tsx
+import { useEffect, useId, useState, type SubmitEvent } from "react";
+import { Button } from "../ui/Button";
+import { controlClass } from "../ui/Field";
+
+const DELAY_MS = 400;
+
+/**
+ * The free-text search. It applies itself after a short pause in typing, so
+ * the list follows without a request per key; Enter applies it at once.
+ */
+export function SearchBox({
+  value,
+  onSearch,
+}: {
+  value: string;
+  onSearch: (q: string) => void;
+}) {
+  const id = useId();
+  const [text, setText] = useState(value);
+  const [shown, setShown] = useState(value);
+
+  // The URL changed from outside (back button, "Clear"): show its value.
+  // Adjusted while rendering, not in an effect, so there is no extra render
+  // with the old text (React's "storing information from previous renders").
+  if (value !== shown) {
+    setShown(value);
+    setText(value);
+  }
+
+  useEffect(() => {
+    if (text.trim() === value.trim()) return;
+    const timer = setTimeout(() => {
+      onSearch(text);
+    }, DELAY_MS);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [text, value, onSearch]);
+
+  function submit(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    onSearch(text);
+  }
+
+  return (
+    <form role="search" onSubmit={submit} className="flex grow items-end gap-2">
+      <div className="grow space-y-1">
+        <label htmlFor={id} className="block text-sm font-medium">
+          Search the texts
+        </label>
+        <input
+          id={id}
+          type="search"
+          className={controlClass}
+          placeholder="e.g. battery drain"
+          aria-describedby={`${id}-hint`}
+          maxLength={200}
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
+          }}
+        />
+        <p id={`${id}-hint`} className="text-xs text-muted">
+          Every word must appear; the start of a word is enough (batter finds
+          battery).
+        </p>
+      </div>
+      <Button type="submit" className="mb-5">
+        Search
+      </Button>
+    </form>
+  );
+}
+```
+
+`apps/frontend/src/feedback/FeedbackDetailPage.tsx`:
+
+```tsx
+import { useState } from "react";
+import { Link, useLocation, useParams } from "react-router";
+import { ApiError } from "../api/client";
+import type { Correction, FeedbackDetail } from "../api/types";
+import { CHANNEL_LABELS } from "../api/vocabulary";
+import { Alert } from "../ui/Alert";
+import { Badge } from "../ui/Badge";
+import { Button } from "../ui/Button";
+import { Card } from "../ui/Card";
+import { formatDateTime } from "../ui/format";
+import { Loading } from "../ui/Loading";
+import { PageHeader } from "../ui/PageHeader";
+import { useCorrections, useFeedbackItem, useTopicLabels } from "./queries";
+import {
+  ReviewedBadge,
+  SentimentBadge,
+  Stars,
+  StatusBadge,
+  UrgencyBadge,
+} from "./TagBadges";
+import { TagEditor } from "./TagEditor";
+
+function Meta({
+  label,
+  children,
+}: {
+  label: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div>
+      <dt className="text-xs text-muted">{label}</dt>
+      <dd className="text-sm">{children}</dd>
+    </div>
+  );
+}
+
+function Tags({ item }: { item: FeedbackDetail }) {
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <SentimentBadge value={item.sentiment} />
+        {item.sentimentScore !== null && (
+          <span className="text-xs text-muted">
+            score {item.sentimentScore.toFixed(2)}
+          </span>
+        )}
+        <UrgencyBadge value={item.urgency} />
+        {item.humanReviewed && <ReviewedBadge />}
+      </div>
+      {item.topics.length > 0 ? (
+        <ul className="space-y-1 text-sm" aria-label="Topics">
+          {item.topics.map((t) => (
+            <li key={t.code} className="flex items-center gap-2">
+              <span>{t.label}</span>
+              <Badge tone={t.source === "human" ? "accent" : "plain"}>
+                {t.source === "human"
+                  ? "set by a person"
+                  : `AI${t.confidence === null ? "" : `, ${Math.round(t.confidence * 100)}% sure`}`}
+              </Badge>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-sm text-muted">No topics.</p>
+      )}
+      {item.summary && (
+        <div>
+          <h3 className="text-xs text-muted">AI summary</h3>
+          <p className="text-sm">{item.summary}</p>
+        </div>
+      )}
+      {item.modelId && (
+        <p className="text-xs text-muted">
+          Tagged by {item.modelId}
+          {item.promptVersion && `, prompt ${item.promptVersion}`}
+          {item.processedAt && ` on ${formatDateTime(item.processedAt)}`}.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function History({ id }: { id: number }) {
+  const topicLabel = useTopicLabels();
+  const corrections = useCorrections(id);
+  if (corrections.isPending) return <Loading />;
+  if (corrections.isError)
+    return <Alert tone="error">{corrections.error.message}</Alert>;
+  if (corrections.data.length === 0) {
+    return (
+      <p className="text-sm text-muted">Nobody has corrected this item.</p>
+    );
+  }
+  const show = (c: Correction, value: string | null) =>
+    value === null
+      ? "—"
+      : c.field === "topic"
+        ? topicLabel(value as never)
+        : value;
+  return (
+    <ol className="space-y-2 text-sm">
+      {corrections.data.map((c) => (
+        <li key={c.id}>
+          <span className="font-medium">{c.username ?? "a deleted user"}</span>{" "}
+          changed {c.field}: {show(c, c.oldValue)} → {show(c, c.newValue)}{" "}
+          <span className="text-xs text-muted">
+            ({formatDateTime(c.createdAt)}
+            {c.modelId && `; replaced ${c.modelId}`})
+          </span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+export function FeedbackDetailPage() {
+  const id = Number(useParams().id);
+  const location = useLocation();
+  const state = location.state as { listSearch?: string } | null;
+  const backTo = `/feedback${state?.listSearch ?? ""}`;
+  const [editing, setEditing] = useState(false);
+  const item = useFeedbackItem(id);
+
+  const back = (
+    <Link to={backTo} className="text-sm text-accent hover:underline">
+      ← Back to the list
+    </Link>
+  );
+
+  if (!Number.isInteger(id) || id < 1) {
+    return <Alert tone="error">This is not a feedback item's address.</Alert>;
+  }
+  if (item.isPending) return <Loading />;
+  if (item.isError) {
+    return (
+      <div className="space-y-4">
+        {back}
+        <Alert tone="error">
+          {item.error instanceof ApiError && item.error.status === 404
+            ? "There is no feedback item with this number."
+            : item.error.message}
+        </Alert>
+      </div>
+    );
+  }
+
+  const data = item.data;
+  return (
+    <div className="space-y-6">
+      {back}
+      <PageHeader
+        title={`Feedback #${data.id}`}
+        description={`${CHANNEL_LABELS[data.channel]}${data.product ? ` · ${data.product}` : ""}`}
+        actions={<StatusBadge value={data.status} />}
+      />
+      <div className="grid gap-6 lg:grid-cols-[1fr_24rem]">
+        <div className="space-y-6">
+          <Card title="What the customer wrote">
+            {/* Plain text, escaped by React: a customer's text is never markup. */}
+            <p className="text-base leading-relaxed whitespace-pre-wrap">
+              {data.text}
+            </p>
+            <dl className="mt-5 grid grid-cols-2 gap-4 border-t border-line pt-4 sm:grid-cols-4">
+              <Meta label="Received">{formatDateTime(data.receivedAt)}</Meta>
+              <Meta label="Stars">
+                {data.rating === null ? "—" : <Stars rating={data.rating} />}
+              </Meta>
+              <Meta label="Language">{data.language}</Meta>
+              <Meta label="Import">
+                {data.importJobId === null ? "—" : `#${data.importJobId}`}
+              </Meta>
+            </dl>
+          </Card>
+          <Card title="Corrections">
+            <History id={data.id} />
+          </Card>
+        </div>
+        <Card
+          title="Tags"
+          actions={
+            !editing && (
+              <Button
+                size="sm"
+                onClick={() => {
+                  setEditing(true);
+                }}
+              >
+                Correct
+              </Button>
+            )
+          }
+        >
+          {editing ? (
+            <TagEditor
+              item={data}
+              onDone={() => {
+                setEditing(false);
+              }}
+            />
+          ) : (
+            <Tags item={data} />
+          )}
+        </Card>
+      </div>
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/feedback/TagEditor.tsx`:
+
+```tsx
+import { useState, type SubmitEvent } from "react";
+import type {
+  FeedbackDetail,
+  Sentiment,
+  TopicCode,
+  Urgency,
+} from "../api/types";
+import {
+  MAX_TOPICS,
+  SENTIMENT_LABELS,
+  SENTIMENTS,
+  TOPIC_CODES,
+  URGENCIES,
+  URGENCY_LABELS,
+} from "../api/vocabulary";
+import { Alert } from "../ui/Alert";
+import { Button } from "../ui/Button";
+import { Checkbox } from "../ui/Checkbox";
+import { Fieldset } from "../ui/Fieldset";
+import { useCorrectTags, useTopicLabels } from "./queries";
+
+/**
+ * A person's correction. It sends the whole tag set as it should be (the API's
+ * PUT); the backend writes only the differences and locks the item for the AI.
+ */
+export function TagEditor({
+  item,
+  onDone,
+}: {
+  item: FeedbackDetail;
+  onDone: () => void;
+}) {
+  const topicLabel = useTopicLabels();
+  const correct = useCorrectTags(item.id);
+  const [sentiment, setSentiment] = useState<Sentiment | null>(item.sentiment);
+  const [urgency, setUrgency] = useState<Urgency | null>(item.urgency);
+  const [topics, setTopics] = useState<TopicCode[]>(
+    item.topics.map((t) => t.code),
+  );
+  const full = topics.length >= MAX_TOPICS;
+
+  function submit(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!sentiment || !urgency) return;
+    correct.mutate(
+      { sentiment, urgency, topics },
+      {
+        onSuccess: onDone,
+      },
+    );
+  }
+
+  return (
+    <form onSubmit={submit} className="space-y-5" aria-label="Correct the tags">
+      {correct.isError && <Alert tone="error">{correct.error.message}</Alert>}
+      <div className="grid gap-5 sm:grid-cols-2">
+        <Fieldset legend="Sentiment">
+          {SENTIMENTS.map((value) => (
+            <Checkbox
+              key={value}
+              kind="radio"
+              name="sentiment"
+              label={SENTIMENT_LABELS[value]}
+              checked={sentiment === value}
+              onChange={() => {
+                setSentiment(value);
+              }}
+            />
+          ))}
+        </Fieldset>
+        <Fieldset legend="Urgency">
+          {URGENCIES.map((value) => (
+            <Checkbox
+              key={value}
+              kind="radio"
+              name="urgency"
+              label={URGENCY_LABELS[value]}
+              checked={urgency === value}
+              onChange={() => {
+                setUrgency(value);
+              }}
+            />
+          ))}
+        </Fieldset>
+      </div>
+      <Fieldset legend={`Topics (at most ${MAX_TOPICS})`}>
+        <div className="grid gap-1.5 sm:grid-cols-2">
+          {TOPIC_CODES.map((code) => {
+            const checked = topics.includes(code);
+            return (
+              <Checkbox
+                key={code}
+                label={topicLabel(code)}
+                checked={checked}
+                // A fourth topic cannot be ticked: the API would refuse it.
+                disabled={!checked && full}
+                onChange={(e) => {
+                  setTopics(
+                    e.target.checked
+                      ? [...topics, code]
+                      : topics.filter((t) => t !== code),
+                  );
+                }}
+              />
+            );
+          })}
+        </div>
+      </Fieldset>
+      <p className="text-xs text-muted">
+        Once saved, the item is marked as reviewed by a person, and the AI never
+        changes its tags again, not even in a reprocessing.
+      </p>
+      <div className="flex gap-2">
+        <Button
+          type="submit"
+          variant="primary"
+          disabled={!sentiment || !urgency || correct.isPending}
+        >
+          {correct.isPending ? "Saving…" : "Save the tags"}
+        </Button>
+        <Button onClick={onDone}>Cancel</Button>
+      </div>
+    </form>
+  );
+}
+```
+
+`apps/frontend/src/feedback/TagBadges.tsx`:
+
+```tsx
+/**
+ * The colours of the tags, in one place: every page shows a negative item,
+ * a high urgency or a failed status the same way.
+ */
+import type { Sentiment, Status, Urgency } from "../api/types";
+import {
+  SENTIMENT_LABELS,
+  STATUS_LABELS,
+  URGENCY_LABELS,
+} from "../api/vocabulary";
+import { Badge, type BadgeTone } from "../ui/Badge";
+
+const SENTIMENT_TONES: Record<Sentiment, BadgeTone> = {
+  negative: "negative",
+  neutral: "neutral",
+  positive: "positive",
+};
+
+const URGENCY_TONES: Record<Urgency, BadgeTone> = {
+  high: "negative",
+  medium: "warning",
+  low: "neutral",
+};
+
+const STATUS_TONES: Record<Status, BadgeTone> = {
+  new: "accent",
+  queued: "accent",
+  processing: "accent",
+  done: "plain",
+  failed: "negative",
+};
+
+export function SentimentBadge({ value }: { value: Sentiment | null }) {
+  if (!value) return <Badge>No sentiment</Badge>;
+  return <Badge tone={SENTIMENT_TONES[value]}>{SENTIMENT_LABELS[value]}</Badge>;
+}
+
+export function UrgencyBadge({ value }: { value: Urgency | null }) {
+  if (!value) return null;
+  return (
+    <Badge tone={URGENCY_TONES[value]}>{URGENCY_LABELS[value]} urgency</Badge>
+  );
+}
+
+export function StatusBadge({ value }: { value: Status }) {
+  return <Badge tone={STATUS_TONES[value]}>{STATUS_LABELS[value]}</Badge>;
+}
+
+export function ReviewedBadge() {
+  return (
+    <Badge
+      tone="accent"
+      title="A person set these tags; the AI never overwrites them."
+    >
+      Human reviewed
+    </Badge>
+  );
+}
+
+/** Stars as text, with a label a screen reader reads as a number. */
+export function Stars({ rating }: { rating: number | null }) {
+  if (rating === null) return null;
+  return (
+    <span
+      role="img"
+      aria-label={`${rating} of 5 stars`}
+      className="text-warning"
+    >
+      {"★".repeat(rating)}
+      <span className="text-line">{"★".repeat(5 - rating)}</span>
+    </span>
+  );
+}
+```
+
+`apps/frontend/src/ui/Button.tsx`:
+
+```tsx
+import type { ButtonHTMLAttributes } from "react";
+import { cx } from "./cx";
+
+export type ButtonVariant = "primary" | "secondary" | "danger" | "ghost";
+export type ButtonSize = "sm" | "md";
+
+const base =
+  "inline-flex items-center justify-center gap-2 rounded-md font-medium transition-colors " +
+  "disabled:cursor-not-allowed disabled:opacity-50";
+
+const variants: Record<ButtonVariant, string> = {
+  primary: "bg-accent text-white hover:bg-accent-strong",
+  secondary: "border border-line bg-surface text-ink hover:bg-canvas",
+  danger: "bg-danger text-white hover:brightness-95",
+  ghost: "text-accent hover:bg-accent-soft",
+};
+
+const sizes: Record<ButtonSize, string> = {
+  sm: "px-2.5 py-1 text-sm",
+  md: "px-4 py-2 text-sm",
+};
+
+/** The classes of a button, for a link that should look like one. */
+export function buttonClass(
+  variant: ButtonVariant = "secondary",
+  size: ButtonSize = "md",
+): string {
+  return cx(base, variants[variant], sizes[size]);
+}
+
+interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  variant?: ButtonVariant;
+  size?: ButtonSize;
+}
+
+/** A native <button>: keyboard, focus and form submission come for free. */
+export function Button({
+  variant = "secondary",
+  size = "md",
+  className,
+  type = "button",
+  ...rest
+}: ButtonProps) {
+  return (
+    // type="button" unless it says otherwise: the HTML default, "submit",
+    // would send a form by accident.
+    <button
+      type={type}
+      className={cx(buttonClass(variant, size), className)}
+      {...rest}
+    />
+  );
+}
+```
+
+`apps/frontend/src/ui/Field.tsx`:
+
+```tsx
+import { useId, type InputHTMLAttributes, type ReactNode } from "react";
+import { cx } from "./cx";
+
+export const controlClass =
+  "block w-full rounded-md border border-line bg-surface px-3 py-2 text-sm " +
+  "text-ink placeholder:text-muted aria-[invalid=true]:border-danger";
+
+interface FieldProps extends Omit<InputHTMLAttributes<HTMLInputElement>, "id"> {
+  label: ReactNode;
+  hint?: ReactNode;
+  error?: string | undefined;
+}
+
+/**
+ * A labelled <input>. The label, the hint and the error are tied to the input
+ * by id, so a screen reader reads them with it.
+ */
+export function Field({ label, hint, error, className, ...rest }: FieldProps) {
+  const id = useId();
+  const hintId = hint ? `${id}-hint` : undefined;
+  const errorId = error ? `${id}-error` : undefined;
+  const describedBy = [hintId, errorId].filter(Boolean).join(" ") || undefined;
+  return (
+    <div className={cx("space-y-1", className)}>
+      <label htmlFor={id} className="block text-sm font-medium">
+        {label}
+      </label>
+      <input
+        id={id}
+        className={controlClass}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={describedBy}
+        {...rest}
+      />
+      {hint && (
+        <p id={hintId} className="text-xs text-muted">
+          {hint}
+        </p>
+      )}
+      {error && (
+        <p id={errorId} className="text-sm text-danger">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/ui/Select.tsx`:
+
+```tsx
+import { useId, type ReactNode, type SelectHTMLAttributes } from "react";
+import { cx } from "./cx";
+import { controlClass } from "./Field";
+
+interface SelectProps extends Omit<
+  SelectHTMLAttributes<HTMLSelectElement>,
+  "id"
+> {
+  label: ReactNode;
+  options: readonly { value: string; label: string }[];
+}
+
+/** A labelled native <select>: the browser's own keyboard handling and list. */
+export function Select({ label, options, className, ...rest }: SelectProps) {
+  const id = useId();
+  return (
+    <div className={cx("space-y-1", className)}>
+      <label htmlFor={id} className="block text-sm font-medium">
+        {label}
+      </label>
+      <select id={id} className={controlClass} {...rest}>
+        {options.map((o) => (
+          <option key={o.value} value={o.value}>
+            {o.label}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/ui/Checkbox.tsx`:
+
+```tsx
+import type { InputHTMLAttributes, ReactNode } from "react";
+import { cx } from "./cx";
+
+interface CheckboxProps extends Omit<
+  InputHTMLAttributes<HTMLInputElement>,
+  "type"
+> {
+  label: ReactNode;
+  /** "radio" for one-of-many groups: the same look, the browser's own arrows. */
+  kind?: "checkbox" | "radio";
+}
+
+/** A native checkbox (or radio) inside its <label>: the whole row is clickable. */
+export function Checkbox({
+  label,
+  kind = "checkbox",
+  className,
+  ...rest
+}: CheckboxProps) {
+  return (
+    <label
+      className={cx(
+        "flex items-center gap-2 text-sm has-disabled:cursor-not-allowed has-disabled:opacity-50",
+        className,
+      )}
+    >
+      <input type={kind} className="size-4 accent-accent" {...rest} />
+      <span>{label}</span>
+    </label>
+  );
+}
+```
+
+`apps/frontend/src/ui/Fieldset.tsx`:
+
+```tsx
+import type { ReactNode } from "react";
+import { cx } from "./cx";
+
+/** A group of checkboxes or radios with its <legend>, read as one question. */
+export function Fieldset({
+  legend,
+  children,
+  className,
+}: {
+  legend: ReactNode;
+  children: ReactNode;
+  className?: string;
+}) {
+  return (
+    <fieldset className={cx("space-y-1.5", className)}>
+      <legend className="mb-1 text-sm font-medium">{legend}</legend>
+      {children}
+    </fieldset>
+  );
+}
+```
+
+`apps/frontend/src/ui/Badge.tsx`:
+
+```tsx
+import type { ReactNode } from "react";
+import { cx } from "./cx";
+
+export type BadgeTone =
+  "negative" | "neutral" | "positive" | "warning" | "accent" | "plain";
+
+const tones: Record<BadgeTone, string> = {
+  negative: "bg-negative-soft text-negative",
+  neutral: "bg-neutral-soft text-neutral",
+  positive: "bg-positive-soft text-positive",
+  warning: "bg-warning-soft text-warning",
+  accent: "bg-accent-soft text-accent-strong",
+  plain: "border border-line text-muted",
+};
+
+/** A small label. The colour is never the only signal: the text says it too. */
+export function Badge({
+  tone = "plain",
+  children,
+  title,
+}: {
+  tone?: BadgeTone;
+  children: ReactNode;
+  title?: string;
+}) {
+  return (
+    <span
+      title={title}
+      className={cx(
+        "inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium whitespace-nowrap",
+        tones[tone],
+      )}
+    >
+      {children}
+    </span>
+  );
+}
+```
+
+`apps/frontend/src/ui/Alert.tsx`:
+
+```tsx
+import type { ReactNode } from "react";
+import { cx } from "./cx";
+
+type AlertTone = "error" | "warning" | "success" | "info";
+
+const tones: Record<AlertTone, string> = {
+  error: "border-danger/30 bg-danger-soft text-danger",
+  warning: "border-warning/30 bg-warning-soft text-warning",
+  success: "border-success/30 bg-success-soft text-success",
+  info: "border-accent/30 bg-accent-soft text-accent-strong",
+};
+
+/**
+ * A message box. An error is role="alert", so a screen reader announces it as
+ * soon as it appears; the others are a polite status.
+ */
+export function Alert({
+  tone = "info",
+  children,
+  className,
+}: {
+  tone?: AlertTone;
+  children: ReactNode;
+  className?: string;
+}) {
+  return (
+    <div
+      role={tone === "error" ? "alert" : "status"}
+      className={cx(
+        "rounded-md border px-4 py-3 text-sm",
+        tones[tone],
+        className,
+      )}
+    >
+      {children}
+    </div>
+  );
+}
+```
+
+`apps/frontend/src/test/setup.ts`:
+
+```ts
+import "@testing-library/jest-dom/vitest";
+import { cleanup } from "@testing-library/react";
+import { afterAll, afterEach, beforeAll } from "vitest";
+import { configureClient, setCsrfToken } from "../api/client";
+import { server } from "./server";
+
+// An unmocked request is a test bug: fail loudly instead of reaching a network.
+beforeAll(() => {
+  server.listen({ onUnhandledFrame: "error" });
+});
+afterEach(() => {
+  cleanup();
+  server.resetHandlers();
+  setCsrfToken(null);
+  // The client's hooks are module state: one test's spies must not leak over.
+  configureClient({
+    onUnauthenticated: () => undefined,
+    onPasswordChangeRequired: () => undefined,
+    refreshCsrfToken: () => Promise.resolve(null),
+  });
+});
+afterAll(() => {
+  server.close();
+});
+```
+
+`.github/workflows/ci.yml` (the new job; the other jobs did not change):
+
+```yaml
+frontend:
+  name: frontend
+  runs-on: ubuntu-24.04
+  timeout-minutes: 10
+  permissions:
+    contents: read
+  defaults:
+    run:
+      working-directory: apps/frontend
+  steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: "24"
+        # No cache, as in the backend job: a cache written by one pull
+        # request could be read by another. Off explicitly, so a later
+        # packageManager field in package.json cannot turn it on.
+        package-manager-cache: false
+    - name: Install (exactly the locked versions)
+      run: npm ci
+    - name: Lint (ESLint and Prettier)
+      run: npm run lint
+    - name: Type check
+      run: npm run typecheck
+    - name: Tests
+      run: npm test
+    - name: Build
+      run: npm run build
+    # The types are generated from apps/api/openapi.json, which a backend test
+    # keeps equal to the code. Generating them again must change nothing.
+    - name: API types match the OpenAPI document
+      run: |
+        npm run gen:api
+        git diff --exit-code -- src/api/schema.ts
+```

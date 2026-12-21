@@ -852,3 +852,91 @@ customer's text: no personal data leaves the app, and no customer can inject ins
 paragraph would stand next to the template sentences, which stay as the facts.
 
 </details>
+
+## Phase A8a: the frontend's frame, the login, the list, the detail
+
+### 1. Where does the frontend keep the CSRF token, and why not in `localStorage`? What happens after a page reload?
+
+<details>
+<summary>Answer</summary>
+
+In a module variable in `client.ts`, in memory only. `localStorage` can be read by any script that runs on the page,
+so one injected script would get the token for good; memory is gone with the tab. Nothing is lost by it: after a reload
+the app asks `GET /api/auth/me`, which answers with the user and the session's token. The session cookie itself is
+HttpOnly, so no frontend code can read it at all; the browser sends it with every `/api` request.
+
+</details>
+
+### 2. A user changes the password in one tab, then saves a correction in another. What happens, step by step?
+
+<details>
+<summary>Answer</summary>
+
+The password change ends every session of the user and starts a new one, with a new cookie and a new CSRF token. The
+second tab shares the cookie, so its session is the new one, but it still holds the old token in memory. Its `PUT`
+gets 403 `csrf_failed`. The client then reads `/api/auth/me` again, takes the new token, and sends the request once
+more, which succeeds. It retries exactly once: if the token is refused again, the error reaches the page. A loop here
+would hammer the API forever (the mutation test of this loop never finished).
+
+</details>
+
+### 3. Why are the list's filters in the URL, and why does `parseFilters` check every value even though the frontend wrote the URL itself?
+
+<details>
+<summary>Answer</summary>
+
+In the URL, a filtered list can be bookmarked and sent to a colleague, and the back button and a reload keep it. But a
+URL is user input: it can be typed, edited or come from an old bookmark. An unknown channel, `2026-02-31` or
+`page=-3` sent on to the API would come back as a 422 and an error page; dropped in `parseFilters`, the list still
+works. The same goes for `sort=relevance` without a search, which the API refuses.
+
+</details>
+
+### 4. The filter's "To" day is 30 November. What does the API receive, and why?
+
+<details>
+<summary>Answer</summary>
+
+`to=2026-12-01T00:00:00Z`. In the filter a day is a whole UTC day and "To" includes it; the API's `to` is exclusive
+("received before"). So the frontend sends the midnight after the last day. UTC, because the digest counts its weeks
+in UTC and the dashboard (A8b) will count its days in UTC: a local day would put a late-evening item into a different
+bucket than the filter.
+
+</details>
+
+### 5. How can the frontend's types not drift from the backend, and what fails when someone adds a field to a response model but forgets the rest?
+
+<details>
+<summary>Answer</summary>
+
+The types are generated: the backend's OpenAPI document is committed as `apps/api/openapi.json`, and `npm run gen:api`
+turns it into `src/api/schema.ts`. If the model changes and `openapi.json` is not rewritten, the backend test
+`test_snapshot_matches_the_code` fails. If `openapi.json` is rewritten but the types are not, the frontend CI job
+generates them again and `git diff --exit-code` fails. If a new enum value appears, the type check in `vocabulary.ts`
+fails the build until the runtime list has it.
+
+</details>
+
+### 6. Why is the export a plain link and not a `fetch` call, and does it need the CSRF token?
+
+<details>
+<summary>Answer</summary>
+
+A link lets the browser download the file itself, streamed to disk; a `fetch` would collect the whole CSV in memory
+as a Blob first. The export is a GET, which changes nothing in the data (it writes an export log, but that is a record
+of a read), so it needs no CSRF token: the backend checks the token only on other methods. The cookie goes with the
+link because it is the same origin, and `SameSite=Lax` sends it on a top-level GET.
+
+</details>
+
+### 7. How does the app make sure a customer's text can never run as code in the analyst's browser?
+
+<details>
+<summary>Answer</summary>
+
+React escapes every string it renders, so `<img onerror=...>` in a text shows up as those characters. The only way
+around that in React is the `dangerouslySetInnerHTML` prop, and an ESLint rule forbids it in the whole frontend. A test
+renders such a text and checks that no `<img>` element appears. The CSP header comes with the gateway in A9, as a
+second line of defence.
+
+</details>
