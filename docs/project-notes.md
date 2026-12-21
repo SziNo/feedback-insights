@@ -17846,6 +17846,10 @@ notes, a summary of the experiment in the log, and the AI made visible in the UI
   paragraph pasted into four earlier phases; it was removed from them.
 - **Stale references** to the A9 gateway fixed in `docker-compose.yml`, `apps/frontend/README.md` and an A8a check
   question.
+- **`CLAUDE.md`** (Szino's request after the pull request was opened): the phase line lists the phases as built, with
+  A9 as the wrap-up and the gateway, the CSP and Dependabot in the platform repository; the default model is Amazon
+  Nova Lite (`eu.amazon.nova-lite-v1:0`, prompt `bedrock-3`), Claude Haiku 4.5 the alternative that needs the use case
+  form.
 
 ### Why: the decisions
 

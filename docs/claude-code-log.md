@@ -590,15 +590,18 @@ bad_sort` for relevance without a search.
 - **Approving the plan:** four more items for "Before the platform": RDS MySQL 9.7 on `db.t4g.micro` in `eu-west-1`,
   the one-off Kubernetes Jobs (with the sample data that is not in the image), `COOKIE_SECURE=true`, and the probes'
   meaning (the worker's 503 after repeated refusals included).
+- **After the pull request:** `CLAUDE.md` brought up to date in the same pull request: the phases as they were built
+  (A9 the wrap-up; the gateway, the CSP and Dependabot in the platform repository) and Amazon Nova Lite as the default
+  model, with Haiku 4.5 as the alternative that needs the use case form.
 
 ### Changed from the approved plan
 
 - **The "Tagged by" line stands above the filters,** not above the key numbers: the filters do not apply to it.
 - **One backend test** (analysts may read `/api/tag-versions`), not in the plan.
 - **The phase summaries are a list, not a table:** the table's rows were over 230 characters wide in the raw file.
-- **`CLAUDE.md` is not changed.** The plan proposed updating its phase line for A9 only with Szino's OK, which was not
-  given explicitly; it is left for Szino. Its "Decided versions" also still name Claude Haiku 4.5 as the default model,
-  while the notes (newer, so they win) say Nova Lite since A6.
+- **`CLAUDE.md` was changed in a second commit.** The plan proposed updating its phase line only with Szino's OK, so
+  the first commit left it alone and the pull request pointed out that its "Decided versions" still named Claude Haiku
+  4.5 as the default model (the notes, which win, said Nova Lite since A6). Szino then asked for both.
 
 ### Unsure or wrong
 
