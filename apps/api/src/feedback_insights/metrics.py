@@ -42,6 +42,21 @@ EXPORTS = Counter(
     "CSV exports of the feedback list.",
 )
 
+# Changes people made to the AI's tags, by field (sentiment, urgency, topic): a
+# field corrected often is where the prompt needs work. The details are in the
+# tag_correction table.
+TAG_CORRECTIONS = Counter(
+    "tag_corrections_total",
+    "Tag changes made by people, by field.",
+    ["field"],
+)
+
+# Items an admin put back for tagging again: each costs a provider call share.
+REPROCESSED_ITEMS = Counter(
+    "reprocessed_items_total",
+    "Feedback items put back for tagging by a reprocessing.",
+)
+
 # --- the worker ----------------------------------------------------------------
 
 # Items the worker handled, by result: done (tagged), retry (an error, the

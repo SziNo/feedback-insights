@@ -175,8 +175,17 @@ def db(mysql_engine: Engine) -> Iterator[Engine]:
 
 def _clear(engine: Engine) -> None:
     with engine.begin() as conn:
-        # Sessions go with their users (ON DELETE CASCADE), links with their items.
-        for table in ("feedback", "import_job", "export_log", "app_user", "login_failure"):
+        # Sessions go with their users (ON DELETE CASCADE), links and corrections
+        # with their items.
+        for table in (
+            "feedback",
+            "import_job",
+            "export_log",
+            "reprocess_log",
+            "weekly_digest",
+            "app_user",
+            "login_failure",
+        ):
             conn.execute(text(f"DELETE FROM {table}"))  # noqa: S608  # fixed names
 
 

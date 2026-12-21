@@ -4,7 +4,8 @@
 #
 # Checks, for the api: it starts and answers /healthz; it runs as UID 10001; its
 # logs are JSON; on SIGTERM it finishes a request in flight and exits within 25
-# seconds. For the worker: it passes its start check against ElasticMQ, answers
+# seconds. The digest command gives up on a hanging database with exit 1 and a
+# JSON log. For the worker: it passes its start check against ElasticMQ, answers
 # /healthz while the database hangs, logs JSON, and stops within 25 seconds.
 #
 # Usage: scripts/smoke-test.sh <image>   (needs docker, curl, python3)
@@ -82,6 +83,27 @@ exit_code="$(docker inspect "$PREFIX-app" --format '{{.State.ExitCode}}')"
 [[ "$elapsed" -lt 25 ]] || fail "shutdown took ${elapsed}s (limit 25s)"
 [[ "$exit_code" == "0" ]] || fail "exit code $exit_code after SIGTERM"
 echo "ok: SIGTERM finished the request in flight and exited 0 after ${elapsed}s"
+
+# --- the digest command ----------------------------------------------------------
+
+# A CronJob: against the hanging "database" it must give up (the driver's read
+# timeout), exit 1 so the Job shows a failure, and log only JSON.
+start=$(date +%s)
+set +e
+digest_out="$(docker run --rm --network "$NET" \
+  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+  -e DB_HOST="$PREFIX-db" -e DB_NAME=smoke -e DB_USER=smoke -e DB_PASSWORD=smoke-only \
+  "$IMAGE" digest --week 2026-11-23 2>&1)"
+digest_code=$?
+set -e
+elapsed=$(($(date +%s) - start))
+[[ "$digest_code" == "1" ]] || fail "digest exit code $digest_code, expected 1: $digest_out"
+[[ "$elapsed" -lt 25 ]] || fail "digest took ${elapsed}s to give up (limit 25s)"
+while read -r line; do
+  python3 -c 'import json, sys; json.loads(sys.argv[1])' "$line" || fail "not a JSON log line: $line"
+done <<<"$digest_out"
+grep -q '"message": "digest failed"' <<<"$digest_out" || fail "no 'digest failed' log line"
+echo "ok: digest exits 1 with a JSON log when the database hangs (${elapsed}s)"
 
 # --- the worker ---------------------------------------------------------------
 

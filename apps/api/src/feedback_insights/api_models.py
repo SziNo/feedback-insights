@@ -16,6 +16,14 @@ def _as_utc(value: datetime) -> datetime:
 type UtcDatetime = Annotated[datetime, AfterValidator(_as_utc)]
 
 
+def naive_utc(value: datetime | None) -> datetime | None:
+    """A time from a request, in the database's form: one with a zone is
+    converted, one without is taken as UTC, as the database holds it."""
+    if value is None or value.tzinfo is None:
+        return value
+    return value.astimezone(UTC).replace(tzinfo=None)
+
+
 class ApiModel(BaseModel):
     """camelCase in JSON (the frontend's convention), snake_case in Python."""
 

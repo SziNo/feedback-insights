@@ -2,42 +2,48 @@
 
 The backend: one Python package and one container image. The command decides what runs.
 
-| Command                                          | What it runs                                                         | Phase |
-| ------------------------------------------------ | -------------------------------------------------------------------- | ----- |
-| `feedback-insights api`                          | the HTTP API on port 8080                                            | A1    |
-| `feedback-insights migrate`                      | the database migrations (Alembic), then exits                        | A2    |
-| `feedback-insights generate`                     | writes the sample CSV files (no database, local use)                 | A2    |
-| `feedback-insights create-admin --username NAME` | creates an admin (password from a prompt or `--password-stdin`)      | A3    |
-| `feedback-insights cleanup`                      | deletes expired sessions and old failed-login rows (later a CronJob) | A3    |
-| `feedback-insights import-csv FILE [--dry-run]`  | the API's CSV import from a file, without a login; prints the report | A4    |
-| `feedback-insights eval [--sample N] [--seed S]` | tags the sample files, compares with the ground truth (no database)  | A5    |
-| `feedback-insights worker`                       | tags new items through the queue; health and metrics on port 8080    | A5    |
-| `digest`                                         | the weekly digest                                                    | A7    |
+| Command                                           | What it runs                                                         | Phase |
+| ------------------------------------------------- | -------------------------------------------------------------------- | ----- |
+| `feedback-insights api`                           | the HTTP API on port 8080                                            | A1    |
+| `feedback-insights migrate`                       | the database migrations (Alembic), then exits                        | A2    |
+| `feedback-insights generate`                      | writes the sample CSV files (no database, local use)                 | A2    |
+| `feedback-insights create-admin --username NAME`  | creates an admin (password from a prompt or `--password-stdin`)      | A3    |
+| `feedback-insights cleanup`                       | deletes expired sessions and old failed-login rows (later a CronJob) | A3    |
+| `feedback-insights import-csv FILE [--dry-run]`   | the API's CSV import from a file, without a login; prints the report | A4    |
+| `feedback-insights eval [--sample N] [--seed S]`  | tags the sample files, compares with the ground truth (no database)  | A5    |
+| `feedback-insights worker`                        | tags new items through the queue; health and metrics on port 8080    | A5    |
+| `feedback-insights digest [--week D] [--weeks N]` | writes the weekly digest (a CronJob on Mondays); `--weeks` backfills | A7    |
 
 ## Endpoints
 
-| Path                            | What                                                                             |
-| ------------------------------- | -------------------------------------------------------------------------------- |
-| `GET /healthz`                  | the process is alive; never checks the database                                  |
-| `GET /readyz`                   | the database answers (`SELECT 1`); `503 {"status": "unavailable"}` otherwise     |
-| `GET /metrics`                  | Prometheus metrics                                                               |
-| `GET /api/docs`                 | the OpenAPI documentation                                                        |
-| `POST /api/auth/login`          | log in (JSON only); sets the session cookie, returns the user and the CSRF token |
-| `POST /api/auth/logout`         | end the session on the server                                                    |
-| `GET /api/auth/me`              | the logged-in user and the CSRF token (after a page reload)                      |
-| `POST /api/auth/password`       | change one's own password; ends every other session                              |
-| `GET /api/users`                | admin: list users                                                                |
-| `POST /api/users`               | admin: create a user with a temporary password                                   |
-| `PATCH /api/users/{id}`         | admin: change the role or disable/enable                                         |
-| `POST /api/users/{id}/password` | admin: set a new temporary password (also lifts a lock)                          |
-| `POST /api/imports`             | admin: import a CSV (`text/csv` body); `?dryRun=true` only checks and counts     |
-| `GET /api/imports`              | admin: the import jobs, newest first, paged                                      |
-| `GET /api/imports/{id}`         | admin: one import job with its row errors                                        |
-| `GET /api/feedback`             | the list: filters, free-text search, sorting, paging                             |
-| `GET /api/feedback/export.csv`  | the same list as a CSV file (every export is logged)                             |
-| `GET /api/feedback/{id}`        | one item with its whole text and its topics                                      |
-| `GET /api/topics`               | the fixed topic list, for the filter                                             |
-| `GET /api/products`             | the products that occur, for the filter                                          |
+| Path                                 | What                                                                             |
+| ------------------------------------ | -------------------------------------------------------------------------------- |
+| `GET /healthz`                       | the process is alive; never checks the database                                  |
+| `GET /readyz`                        | the database answers (`SELECT 1`); `503 {"status": "unavailable"}` otherwise     |
+| `GET /metrics`                       | Prometheus metrics                                                               |
+| `GET /api/docs`                      | the OpenAPI documentation                                                        |
+| `POST /api/auth/login`               | log in (JSON only); sets the session cookie, returns the user and the CSRF token |
+| `POST /api/auth/logout`              | end the session on the server                                                    |
+| `GET /api/auth/me`                   | the logged-in user and the CSRF token (after a page reload)                      |
+| `POST /api/auth/password`            | change one's own password; ends every other session                              |
+| `GET /api/users`                     | admin: list users                                                                |
+| `POST /api/users`                    | admin: create a user with a temporary password                                   |
+| `PATCH /api/users/{id}`              | admin: change the role or disable/enable                                         |
+| `POST /api/users/{id}/password`      | admin: set a new temporary password (also lifts a lock)                          |
+| `POST /api/imports`                  | admin: import a CSV (`text/csv` body); `?dryRun=true` only checks and counts     |
+| `GET /api/imports`                   | admin: the import jobs, newest first, paged                                      |
+| `GET /api/imports/{id}`              | admin: one import job with its row errors                                        |
+| `GET /api/feedback`                  | the list: filters, free-text search, sorting, paging                             |
+| `GET /api/feedback/export.csv`       | the same list as a CSV file (every export is logged)                             |
+| `GET /api/feedback/{id}`             | one item with its whole text and its topics                                      |
+| `PUT /api/feedback/{id}/tags`        | correct the tags (sentiment, urgency, topics); the AI never changes them again   |
+| `GET /api/feedback/{id}/corrections` | the item's corrections: who, when, from what to what                             |
+| `GET /api/topics`                    | the fixed topic list, for the filter                                             |
+| `GET /api/products`                  | the products that occur, for the filter                                          |
+| `GET /api/tag-versions`              | the model and prompt versions that tagged the items, with counts                 |
+| `POST /api/reprocess`                | admin: put selected items back for tagging; a dry run unless `confirm: true`     |
+| `GET /api/digests`                   | the weekly digests, newest first (`?limit=`, default 12)                         |
+| `GET /api/digests/{date}`            | the digest of the week that contains the date                                    |
 
 `/healthz`, `/readyz` and `/metrics` are at the root on purpose: CloudFront forwards only `/api/*`, so they stay inside
 the cluster.
@@ -72,6 +78,7 @@ variable (never its value) and exit code 1.
 | `SESSION_MAX_HOURS`    | no       | `12`                        | a session ends this long after the login in any case                 |
 | `IMPORT_MAX_BYTES`     | no       | `10485760` (10 MiB)         | the largest CSV an import accepts; `413 file_too_large` above it     |
 | `IMPORT_MAX_ROWS`      | no       | `50000`                     | the most data rows in one CSV; `422 too_many_rows` above it          |
+| `REPROCESS_MAX_ITEMS`  | no       | `5000`                      | the most items one reprocessing may put back; `422 too_many_items`   |
 | `AI_PROVIDER`          | no       | `fake`                      | who tags the items: `fake` (free, local) or `bedrock` (paid)         |
 | `MASK_PII`             | no       | `true`                      | mask e-mails and phone numbers before a text goes to the provider    |
 | `AI_BATCH_SIZE`        | no       | `10`                        | items per provider call (1–20); the worker takes at most 10 at once  |
@@ -91,7 +98,8 @@ The worker needs these as well (the API does not: it never touches the queue):
 | `DISPATCH_INTERVAL_SECONDS` | no       | `5`     | how often the dispatcher looks for new items                             |
 | `AWS_ENDPOINT_URL_SQS`      | no       | AWS     | botocore's own variable: only for ElasticMQ (`http://elasticmq:9324`)    |
 
-With `AI_PROVIDER=bedrock` (the worker and the eval):
+With `AI_PROVIDER=bedrock` (the worker and the eval; the api too, for the reprocessing estimate: give it the worker's
+values):
 
 | Variable                        | Required | Default                    | Meaning                                                |
 | ------------------------------- | -------- | -------------------------- | ------------------------------------------------------ |
@@ -122,7 +130,7 @@ and `password` answers `403 password_change_required`).
 
 | Role      | May                                                                   |
 | --------- | --------------------------------------------------------------------- |
-| `analyst` | read, filter, search, export; correct tags (from A7)                  |
+| `analyst` | read, filter, search, export; correct tags                            |
 | `admin`   | everything an analyst may, plus import, reprocessing, user management |
 
 - **Session:** a random token in the `fi_session` cookie (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/api`). The
@@ -186,6 +194,7 @@ docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate import-csv /d
 | `channel`, `product`, `sentiment`, `urgency`, `status` | repeatable: any of the given values                                                                                      |
 | `topic`                                                | repeatable: items with any of these topics                                                                               |
 | `humanReviewed`                                        | `true` or `false`                                                                                                        |
+| `modelId`, `promptVersion`                             | repeatable: items tagged by these models or prompt versions                                                              |
 | `mismatch`                                             | `true`: 4–5 stars with a negative sentiment, or 1–2 stars with a positive one                                            |
 | `q`                                                    | words in the text (MySQL FULLTEXT): every word must occur, each as a prefix                                              |
 | `sort`                                                 | `-receivedAt` (default), `receivedAt`, `rating`, `-rating`, `sentimentScore`, `-sentimentScore`, `relevance` (needs `q`) |
@@ -196,6 +205,72 @@ docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate import-csv /d
 - **Export:** UTF-8 with a BOM (Excel opens it right), `\r\n` line ends. A text cell that starts with `=`, `+`, `-`,
   `@`, a tab or a carriage return gets a `'` in front, so a spreadsheet does not run it as a formula. Every export is
   written to `export_log` (who, which filters, how many rows) and to the `audit` log.
+
+## Corrections
+
+`PUT /api/feedback/{id}/tags` (analysts and admins) takes the whole tag set as the person leaves it:
+
+```json
+{
+  "sentiment": "negative",
+  "urgency": "high",
+  "topics": ["delivery", "returns"]
+}
+```
+
+- Zero to three topics, each once; the summary is not a tag and is refused. The answer is the item, as stored.
+- Only the differences are written, one row each in `tag_correction` (who, when, field, old and new value, and the
+  `model_id` and `prompt_version` whose tag was replaced). Sending the same tags again changes nothing.
+- The item becomes `humanReviewed`: the worker never overwrites it, and a reprocessing never selects it. A `new`,
+  `queued` or `failed` item becomes `done` (it now has tags).
+- A topic the AI set and the person kept stays `source: ai` with its confidence; an added one is `source: human`.
+- A changed sentiment clears `sentimentScore`: the AI's score belonged to the AI's sentiment.
+
+## Reprocessing
+
+After a new prompt or model, an admin puts the items of the old version back for tagging. `POST /api/reprocess` takes
+the list's filters as JSON (plural names: `channels`, `topics`, `modelIds`, `promptVersions`, `from`, `to`, `q`, ...)
+and `confirm`:
+
+```text
+# a dry run: how many, and what it would cost with the configured provider
+{"promptVersions": ["bedrock-2"]}
+# -> {"confirmed": false, "count": 1200, "maxItems": 5000, "estimate": {"calls": 120, "costUsd": 0.0468, ...}}
+{"promptVersions": ["bedrock-2"], "confirm": true}
+# -> {"confirmed": true, "count": 1198, ...}   the items that really went back
+```
+
+- Only `done` and `failed` items that no person reviewed are ever selected, in the dry run too, so its estimate is
+  for exactly those items. Items in flight are left alone; their tags arrive anyway.
+- The confirmed run selects again under row locks and returns the number it really put back (an item may have been
+  corrected since the dry run). Over `REPROCESS_MAX_ITEMS` it is refused (`422 too_many_items`) and the dry run gives
+  no estimate.
+- One reprocessing at a time (a MySQL `GET_LOCK`, across every api copy): a second gets `409 reprocess_busy`.
+- The items go back to `new`, the worker's outbox; the dispatcher and the worker do the rest, and the old tags stay
+  visible until the new ones are written. Every run is written to `reprocess_log` and the `audit` log.
+- `GET /api/tag-versions` lists the versions with their item counts and how many a reprocessing would take.
+
+## The weekly digest
+
+`feedback-insights digest` writes what changed in a week (Monday to Sunday, UTC, by `received_at`) into
+`weekly_digest`: the numbers as JSON and a few sentences, for example
+
+```text
+Week of 24 Nov 2025: 89 feedback items, 89 tagged.
+Sentiment: 54% negative, 26% positive; negative up 3 points on the 4-week average (51%).
+Delivery up 118.8%: 42 items against an average of 19.2 (71% of them negative).
+```
+
+- Each week is compared with the average of the four weeks before it; weeks before the first item are not counted.
+  A topic is mentioned only with at least 10 items and a change of at least 20 %; at most three of them.
+- Only tagged items count, with a person's corrections; under 90 % tagged, the text says the week is not finished.
+- Running it again rewrites the same weeks (the latest data wins), so a CronJob that runs twice is harmless.
+- **The sentences come from templates, not from a model.** The brief planned an AI-written digest; it is
+  deliberately postponed to the optional A10 (see the notes, A7).
+
+```bash
+docker compose run --rm migrate digest --week 2026-11-29 --weeks 78   # backfill the sample's 18 months
+```
 
 ## AI tagging
 
@@ -298,7 +373,7 @@ deliveries SQS moves the message to the dead-letter queue, and the drain marks t
 
 ## Database
 
-Eight tables so far; the others (corrections, digests) come with the phase whose feature uses them.
+Eleven tables.
 
 | Table            | What                                                                                                                                                                  |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -310,6 +385,9 @@ Eight tables so far; the others (corrections, digests) come with the phase whose
 | `feedback_topic` | an item's topics, each with `source` (`ai` or `human`) and the AI's `confidence`                                                                                      |
 | `import_job`     | one CSV import: who, from where (`api`/`cli`), status, the counts and the first 100 row errors                                                                        |
 | `export_log`     | one export: who, the filters, how many rows                                                                                                                           |
+| `tag_correction` | one change a person made to an item's tags: who, when, field, old and new value, the model and prompt whose tag was replaced                                          |
+| `reprocess_log`  | one reprocessing: who, the filters, how many items went back, the estimated cost                                                                                      |
+| `weekly_digest`  | one week's digest (unique on `week_start`): the numbers as JSON, the text                                                                                             |
 
 The fixed values (channels, statuses, sentiments, urgencies, topics) are in `vocabulary.py`; the columns are `VARCHAR`
 with a `CHECK` constraint, so the database itself refuses anything else. All times are UTC: every connection sets its
@@ -321,7 +399,7 @@ compose), never at app start. A MySQL lock (`GET_LOCK`) makes a second run wait 
 ```bash
 cd apps/api
 # change models.py, then, against a database at the current head:
-uv run --env-file .env alembic revision --autogenerate --rev-id 0005 -m "what changed"
+uv run --env-file .env alembic revision --autogenerate --rev-id 0006 -m "what changed"
 # read and tidy the generated file; the tests check that models and migrations agree
 ```
 
@@ -362,6 +440,8 @@ the metrics.
 | `auth_logins_total`             | `result` (`ok`, `bad_credentials`, `ip_limited`) |
 | `import_rows_total`             | `result` (`new`, `duplicate`, `invalid`)         |
 | `exports_total`                 |                                                  |
+| `tag_corrections_total`         | `field` (`sentiment`, `urgency`, `topic`)        |
+| `reprocessed_items_total`       |                                                  |
 
 The worker's own (on its port 8080):
 
@@ -421,8 +501,8 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pyt
 Without `TEST_DATABASE_URL` or `TEST_SQS_ENDPOINT` those tests are skipped locally; in CI they fail instead, so they
 can never be skipped silently.
 
-The image's smoke test, for the api and the worker (read-only filesystem, UID 10001, JSON logs, graceful shutdown;
-the worker against ElasticMQ):
+The image's smoke test, for the api, the worker and the digest command (read-only filesystem, UID 10001, JSON logs,
+graceful shutdown; the worker against ElasticMQ; the digest's exit code 1 when the database hangs):
 
 ```bash
 docker build -t feedback-insights-api:dev apps/api

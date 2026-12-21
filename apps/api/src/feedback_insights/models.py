@@ -2,15 +2,14 @@
 
 The core of the domain (feedback items, the fixed topic list and the link between
 them, A2), the login tables (users, sessions, failed logins, A3), the import and
-export records (A4) and an item's queue state (A5b). The other tables
-(corrections, digests) are added in the phase whose feature uses them, each with
-its own migration.
+export records (A4), an item's queue state (A5b), and the corrections, the
+reprocessing log and the weekly digests (A7).
 
 All times are UTC. MySQL DATETIME holds no time zone, so every connection sets its
 session time zone to UTC (see db.py) and the code only writes UTC values.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
 
@@ -18,6 +17,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     CheckConstraint,
+    Date,
     DateTime,
     Enum,
     ForeignKey,
@@ -36,6 +36,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from feedback_insights.vocabulary import (
     Channel,
+    CorrectionField,
     ImportSource,
     ImportStatus,
     Role,
@@ -307,3 +308,75 @@ class ExportLog(Base):
     filters: Mapped[dict[str, object]] = mapped_column(JSON)
     row_count: Mapped[int] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+
+
+class TagCorrection(Base):
+    """One change a person made to an item's tags: who, when, from what to what.
+
+    The model and prompt that produced the replaced tag are copied in, so the
+    corrections show later where each model version is most often wrong, even
+    after the item was reprocessed.
+    """
+
+    __tablename__ = "tag_correction"
+    __table_args__ = (
+        # The item's history, newest first.
+        Index(None, "feedback_id", "created_at"),
+        # "Which field is corrected most, and when": a later report.
+        Index(None, "field", "created_at"),
+        TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    feedback_id: Mapped[int] = mapped_column(ForeignKey("feedback.id", ondelete="CASCADE"))
+    # Kept when the user is deleted: the correction stays a fact.
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("app_user.id", ondelete="SET NULL"), index=True
+    )
+    field: Mapped[CorrectionField] = mapped_column(str_enum(CorrectionField, "field"))
+    # NULL means "none": a topic added has no old value, a removed one no new value,
+    # and an item the AI never tagged has no old sentiment.
+    old_value: Mapped[str | None] = mapped_column(String(32))
+    new_value: Mapped[str | None] = mapped_column(String(32))
+    model_id: Mapped[str | None] = mapped_column(String(128))
+    prompt_version: Mapped[str | None] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class ReprocessLog(Base):
+    """Every reprocessing an admin started: it may cost money (a Bedrock call per
+    ten items), so who, which items and the estimate are kept."""
+
+    __tablename__ = "reprocess_log"
+    __table_args__ = (TABLE_ARGS,)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("app_user.id", ondelete="SET NULL"), index=True
+    )
+    filters: Mapped[dict[str, object]] = mapped_column(JSON)
+    # The items actually put back, not the dry run's count.
+    item_count: Mapped[int] = mapped_column(Integer)
+    estimated_cost_usd: Mapped[Decimal] = mapped_column(Numeric(10, 4))
+    created_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+
+
+class WeeklyDigest(Base):
+    """What changed in one week (Monday to Sunday, UTC, by received_at).
+
+    One row per week: the digest command writes it again when it runs again
+    (a CronJob may run twice), and the latest numbers win.
+    """
+
+    __tablename__ = "weekly_digest"
+    __table_args__ = (TABLE_ARGS,)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    week_start: Mapped[date] = mapped_column(Date, unique=True)
+    item_count: Mapped[int] = mapped_column(Integer)
+    tagged_count: Mapped[int] = mapped_column(Integer)
+    # The numbers behind the text, for the dashboard's own rendering.
+    data: Mapped[dict[str, object]] = mapped_column(JSON)
+    text: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    updated_at: Mapped[datetime] = mapped_column(DateTime)

@@ -57,7 +57,7 @@ The phases are therefore renumbered:
 | A7    | human corrections, reprocessing, the `digest` command                                                            |
 | A8    | the frontend; a frontend CI job                                                                                  |
 | A9    | the full `docker compose` with the gateway, Dependabot                                                           |
-| (A10) | optional: the natural-language filter                                                                            |
+| (A10) | optional: the natural-language filter; an AI-written digest paragraph (moved here in A7)                         |
 
 #### The data and the company
 
@@ -8636,6 +8636,11 @@ One error (`missing_item`, a `normal` item); injection 5 of 5 tagged.
 test 500 $0.0194: **about $0.059, 6 cents** (the Haiku 4.5 try: nothing). These are the eval's numbers at the
 assumed prices ($0.078 / $0.312); the real figure is to be checked in Cost Explorer.
 
+**The real cost (Cost Explorer, Szino, reported in A7):** Bedrock's actual cost for the day of the runs was **$0.052**,
+against the eval's **$0.059**: about 12 % less. The estimate errs on the expensive side, as intended (the settings use
+the higher EU figures of a third-party tracker). The price settings were not changed: one day's total does not split
+into input and output prices, so the per-token rates cannot be recomputed from it.
+
 ### The code, with its comments
 
 The tests are not copied here; they are in `apps/api/tests/` (`test_bedrock.py`, and new tests in
@@ -9505,4 +9510,1593 @@ def run_eval(
         )
     # The report on stdout as one JSON object, like import-csv's.
     print(json.dumps({**run, **report}))
+```
+
+## Phase A7: human corrections, reprocessing, the weekly digest
+
+A7 finishes the backend. A person can correct an item's tags, and the AI never overwrites the correction; an admin can
+put the items of an old prompt or model back for tagging, with a dry run and a cost estimate first; and a `digest`
+command writes what changed in a week. The brief planned an AI-written digest; its sentences now come from templates,
+and the AI paragraph is postponed to the optional A10 (Szino's decision before the plan, below). One pull request
+(Szino's choice: each pull request has a fixed cost, and the template digest keeps A7 smaller than A5).
+
+### What was built
+
+- **Migration 0005:** three new tables, `tag_correction`, `reprocess_log` and `weekly_digest`. The `feedback` table
+  does not change: `human_reviewed`, `model_id` and `prompt_version` have been there since A2 for exactly this phase.
+- **Corrections:** `PUT /api/feedback/{id}/tags` (analysts and admins) and `GET /api/feedback/{id}/corrections`;
+  `feedback/corrections.py`.
+- **Reprocessing:** `POST /api/reprocess` (admins), with a dry run, a cap (`REPROCESS_MAX_ITEMS`, 5,000), a recount
+  and a lock; `GET /api/tag-versions`; two new list filters, `modelId` and `promptVersion` (the list, the export and
+  the reprocessing share them); `feedback/reprocess.py`, `routes/reprocess.py`.
+- **The digest:** `feedback-insights digest [--week D] [--weeks N]`, `GET /api/digests` and `GET /api/digests/{date}`;
+  `digest/compute.py` (the numbers, the upsert) and `digest/text.py` (the sentences).
+- **One estimate module, `ai/estimate.py`,** used by the eval and the reprocessing, so both give the same number for
+  the same items. The eval's output did not change.
+- **Two metrics:** `tag_corrections_total{field}` and `reprocessed_items_total`.
+- **The smoke test** also runs `digest` in the read-only image against the hanging "database": exit code 1, JSON logs.
+- **A6's real cost** from Cost Explorer, in the A6 results ($0.052 against the estimated $0.059).
+
+### Why: the decisions
+
+**Corrections**
+
+- **The request is the whole tag set, not a list of changes** (`{"sentiment", "urgency", "topics"}`): it says what
+  the item should look like, so sending it twice changes nothing the second time, and the frontend does not have to
+  compute differences. The server writes only the differences, one `tag_correction` row each (a topic added or
+  removed is one row). **Rejected:** `PATCH` with single fields (the frontend edits the tags as one form anyway, and
+  "add topic X" twice would need its own rules).
+- **The correction locks the item for the AI:** `human_reviewed = true`, even when nothing changed (the person looked
+  and agreed). The worker's writes all require `human_reviewed = false` (A5b), and a reprocessing never selects such an
+  item. **No way back to the AI** was built: the brief says the AI never overwrites a correction.
+- **Kept AI topics stay `ai`, added ones are `human`:** `source` says who chose the topic, and the AI's confidence is
+  kept. **Rejected:** turning every topic of a corrected item into `human` (it loses who chose what and the
+  confidence; the item-level flag is already the lock).
+- **A changed sentiment clears the score:** the AI's −0.8 belonged to the AI's "negative"; next to a person's
+  "positive" it would be a wrong number, and a person gives no score. An unchanged sentiment keeps it.
+- **A `new`, `queued` or `failed` item becomes `done`:** it now has tags. For `new` this matters: the dispatcher's pick
+  does not look at `human_reviewed`, so a corrected `new` item would otherwise be sent to the queue (only to be skipped
+  by the worker). This also closes A6's open thread: a `failed` item, for example one whose injected text broke the
+  model's answer, can now be tagged by a person.
+- **Each correction row records the `model_id` and `prompt_version` whose tag was replaced,** so the table shows later
+  which version is most often wrong, even after the item was reprocessed.
+- **The summary is not editable:** it is the AI's text, not a tag; a body with `summary` is refused (`extra="forbid"`).
+- **Concurrency with the worker:** the correction locks the item's row (`SELECT ... FOR UPDATE`) before it reads the
+  tags. The worker's write takes the same row lock first. Whoever comes first wins: if the worker committed first, the
+  correction sees its tags and logs them as the old values; if the correction committed first, the worker's write
+  finds `human_reviewed` and changes nothing. Both orders are tested.
+- **The correction runs in its own session, in READ COMMITTED,** like the worker: under REPEATABLE READ its locking
+  reads and topic deletes would also lock the gaps between other items' topic rows, the deadlock A5b found. The first
+  version switched the request's session instead; a test run showed SQLAlchemy's warning that the isolation level was
+  ignored (the login check had already used the connection), so it now opens its own.
+
+**Reprocessing (Szino's additions before the plan: the recount, the lock, the selection)**
+
+- **Back to `new`, the worker's outbox:** the dispatcher sends the items, the worker replaces the AI's tags (never a
+  person's). Nothing is sent from the api, so there is still one sending path, and the api's role needs no SQS
+  permission. **Rejected:** sending from the api (a second path and a new permission); clearing the old tags first (the
+  list would show untagged items for minutes; the old tags stay until the new ones are written).
+- **One selection for the dry run and the real run:** the list's filter plus `human_reviewed = false` and
+  `status IN ('done', 'failed')`. Reviewed items are out before counting, so the estimate is for exactly the items that
+  would go back (Szino's addition; a test mixes reviewed, in-flight, done and failed items and compares the dry run's
+  count, the estimate's items and the confirmed count). Items in flight (`new`, `queued`, `processing`) are not taken:
+  their tags arrive anyway, and putting a `processing` item back would fight the worker's claim.
+- **The confirmed run does not trust the dry run's number** (Szino): it selects again under row locks, and returns
+  the number the `UPDATE` really changed. A test corrects one item and lets another be picked up between the dry run
+  and the confirmation: the answer is one, not three.
+- **One reprocessing at a time** (Szino): a MySQL `GET_LOCK`, the import's pattern, so it holds across every api copy;
+  a second request gets `409 reprocess_busy`. Two at once would not corrupt anything (the row locks order them), but
+  each would report and log a count the other one changed. The dry run takes no lock: it changes nothing.
+- **A cap, `REPROCESS_MAX_ITEMS` (5,000):** with Bedrock every ten items are a paid call, and an empty filter would
+  select the whole table. Over the cap the confirmed run is refused (`422 too_many_items`), and the dry run returns the
+  count without an estimate, because the estimate reads every selected text. 5,000 is the sample's size with room;
+  at Nova Lite's prices that is about $0.20.
+- **The estimate is the eval's** (`ai/estimate.py`): the same masked texts, the same per-call overhead and output
+  guess. It uses the api's own AI settings, so the api needs the worker's `AI_PROVIDER` and `BEDROCK_*` values to
+  estimate for the right model (documented in `.env.example`). The api never calls Bedrock.
+- **The filter in JSON uses plural names** (`channels`, `promptVersions`), as the export log already does; the list's
+  query parameters stay singular and repeatable. There is no `humanReviewed` field: asking for reviewed items is
+  refused, not ignored.
+- **READ COMMITTED for the locking read:** under REPEATABLE READ a `SELECT ... FOR UPDATE` with a FULLTEXT condition
+  could lock gaps across the table and block imports and the dispatcher for the length of the run.
+- **`GET /api/tag-versions`** lists the `(model_id, prompt_version)` pairs with their counts and how many a
+  reprocessing would take: the admin sees what to choose from. A full scan, without an index: reprocessing is rare, and
+  50,000 rows are a moment.
+- **Every run is logged** in `reprocess_log` (who, the filters, the count that went back, the estimated cost) and in
+  the `audit` log, like exports.
+
+**The digest**
+
+- **A week is Monday 00:00 to Monday 00:00, UTC, by `received_at`:** when the customer wrote, so a late import lands
+  in its own week. The default is the last full week (a CronJob on Monday morning writes the week that just ended).
+- **The comparison is the average of the four weeks before.** One week against the previous one jumps with every busy
+  weekend; four weeks smooth that and still follow a trend. Weeks before the first item are left out of the average:
+  counted as zeros, every early week of the data would look like a jump (a test).
+- **Only tagged items count,** with the tags as they stand (a person's corrections included). Under 90 % tagged, the
+  text says the week is not finished.
+- **What it says:** the count, the negative and positive shares with the change in points, the topics that moved, the
+  three most mentioned topics, the high-urgency count, the mismatch count, the corrections made that week. A topic is
+  mentioned only with at least 10 items (in the week or on average) and a change of at least 20 %, at most three of
+  them, the largest first: "up 300 % (4 against 1)" is noise. The thresholds are constants in `digest/text.py`.
+- **All numbers come from SQL:** three grouped queries over the five weeks (items, sentiments, topics), and two small
+  ones (the first item ever, the week's corrections). `data` (JSON) keeps the numbers, so the frontend can draw its own
+  view, and the text can be checked against them.
+- **Writing a week again replaces it** (`INSERT ... ON DUPLICATE KEY UPDATE` on the unique `week_start`; SQLAlchemy
+  writes MySQL's row-alias form, not the deprecated `VALUES()`). A CronJob that runs twice is harmless, and a digest
+  written before the items were tagged can be rewritten. `created_at` stays, `updated_at` moves.
+- **`--weeks N` backfills** (at most 104): the sample ends on 2026-11-30, so a demo needs its 78 weeks written once.
+- **The command prints one JSON report and exits 1 on any error,** so a Kubernetes Job shows the failure. It has no
+  metric: a CronJob process ends before Prometheus would scrape it.
+
+**The AI digest: postponed on purpose (Szino's decision before the plan)**
+
+- **The brief promised an AI-written digest** ("a scheduled command writes what changed this week"). A7 writes it with
+  templates: free, reproducible, testable to the word, and every sentence states a number that can be checked.
+- **The plan for later, in the optional A10** (with the natural-language filter): the model receives **only the
+  aggregated numbers** (`weekly_digest.data`), **never a customer text**. So no personal data leaves the app and no
+  customer can inject instructions into it. The model writes a short paragraph next to the template sentences, which
+  stay as the checked facts; one call a week, its cost estimated like the eval's (a few hundred tokens, a fraction of a
+  cent). The provider would get a second method beside `tag`; the fake provider would write a fixed paragraph for the
+  tests.
+
+**Smaller changes**
+
+- **`naive_utc`** moved from `routes/feedback.py` to `api_models.py`: the reprocessing body needs the same conversion
+  of a time with a zone.
+- **Every SQLAlchemy warning fails the tests** (`filterwarnings` in `pyproject.toml`): the ignored isolation level
+  above showed only as such a warning, while every test passed.
+- **The correction's answer** is the item as stored. The request's session ends its transaction first (`rollback`),
+  because the login check may have opened a REPEATABLE READ snapshot from before the correction.
+
+### How it works
+
+```text
+PUT /api/feedback/{id}/tags ─ lock the row ─ write the differences ─ human_reviewed = true, status done
+                                                                      └─ the worker and reprocessing skip it from now on
+
+POST /api/reprocess {filters}                 → count + estimate, nothing changes
+POST /api/reprocess {filters, confirm: true}  → GET_LOCK → select again FOR UPDATE → cap → status 'new'
+                                                → reprocess_log, audit → the dispatcher sends → the worker re-tags
+
+digest (CronJob, Monday) → grouped queries over 5 weeks → numbers (JSON) + template sentences → upsert by week
+```
+
+An end-to-end run on compose with the fake provider (below, in the results):
+
+```bash
+curl -X PUT -d '{"sentiment":"positive","urgency":"high","topics":["warranty"]}' .../api/feedback/1/tags
+curl -d '{"promptVersions":["fake-1"]}' .../api/reprocess                  # count 3999 (item 1 is reviewed)
+curl -d '{"promptVersions":["fake-1"],"confirm":true}' .../api/reprocess   # count 3999, then the worker re-tags
+docker compose run --rm api digest --week 2026-11-29 --weeks 78
+```
+
+### Results
+
+- **Tests:** 501 (442 in A6): 256 without any service, 234 against MySQL 9.7, 9 against ElasticMQ, 2 against both;
+  about 56 seconds locally. New: 20 corrections, 18 reprocessing, 12 digest (MySQL), 8 digest text, 1 migration.
+- **Mutations:** each of these broke at least one test: reviewed items not excluded from the selection; the cap check
+  removed; the lock's busy check removed; the score kept on a changed sentiment; a corrected item not set to `done`;
+  an added topic stored as `ai`; baseline weeks before the first item counted; a topic mentioned without the minimum
+  of items. (For the last one the failing assertions were read, to be sure it was not a syntax error.)
+- **Checks:** ruff, ruff format and mypy (strict, 105 files) clean; actionlint clean; zizmor clean (locally with
+  `--offline`); Prettier clean.
+- **Image:** 339 MB (unchanged). The smoke test passed: the api and the worker as before, and `digest` against the
+  hanging database exited 1 after 11–12 seconds (two runs) with JSON logs only.
+- **Compose, the whole sample, fake provider:** 4,000 items imported through the API and tagged in about 54 seconds.
+  Item 1 corrected (four correction rows: sentiment, urgency, one topic removed, one added). `tag-versions` showed
+  `fake / fake-1`: 4,000 items, 3,999 reprocessable. The dry run and the confirmed run both gave 3,999 (cost $0 with
+  the fake provider); right after the confirmation 3,999 items were `new` and item 1 `done`; about 54 seconds later
+  all were `done` again, item 1 unchanged (its `warranty` topic still `human`). One `reprocess_log` row.
+- **The digest of the sample:** 78 weeks (2025-06-02 to 2026-11-23) in 4.9 seconds. It finds the generator's planted
+  trends without being told about them:
+
+```text
+Week of 24 Nov 2025: 89 feedback items, 89 tagged.
+Sentiment: 54% negative, 26% positive; negative up 3 points on the 4-week average (51%).
+Delivery up 118.8%: 42 items against an average of 19.2 (71% of them negative).
+App and website up 81.8%: 10 items against an average of 5.5 (40% of them negative).
+Customer service up 30%: 13 items against an average of 10 (54% of them negative).
+Most mentioned: Delivery (42), Product quality (16), Customer service (13).
+11 high-urgency items (average 8.2).
+2 items where the stars and the text disagree.
+```
+
+The week after (1 Dec 2025): "Delivery up 60.4%: 43 items against an average of 26.8 (86% of them negative)",
+negative sentiment up 18.5 points: the carrier change in the Black Friday peak. The last week (23 Nov 2026): "Price up
+39.5%: 24 items against an average of 17.2 (67% of them negative)": the price rise. These numbers come from the fake
+provider's tags, which follow the generator's keywords closely (A5a); with Bedrock's tags they would differ a little.
+
+### The code, with its comments
+
+The tests are not copied here; they are in `apps/api/tests/` (`test_corrections.py`, `test_reprocess.py`,
+`test_digest.py`, `test_digest_text.py`, and a new test in `test_migrations.py`), and each test's name says what it
+proves. The new modules are shown whole, the changes to existing files as excerpts.
+
+`apps/api/src/feedback_insights/migrations/versions/0005_corrections_reprocess_digest.py`:
+
+```python
+"""Human corrections, the reprocessing log, the weekly digests.
+
+Revision ID: 0005
+Revises: 0004
+Create Date: 2026-12-21
+
+- tag_correction: one row per change a person made to an item's tags;
+- reprocess_log: every reprocessing an admin started, with its estimate;
+- weekly_digest: one row per week, unique on week_start.
+
+New tables only; feedback itself does not change (human_reviewed, model_id and
+prompt_version have been there since 0001). The enum CHECK gets its full name, as
+in the earlier migrations.
+"""
+
+from collections.abc import Sequence
+from typing import Any
+
+import sqlalchemy as sa
+from alembic import op
+
+revision: str = "0005"
+down_revision: str | None = "0004"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+TABLE_OPTIONS: dict[str, Any] = {
+    "mysql_engine": "InnoDB",
+    "mysql_charset": "utf8mb4",
+    "mysql_collate": "utf8mb4_0900_ai_ci",
+}
+
+
+def upgrade() -> None:
+    op.create_table(
+        "tag_correction",
+        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("feedback_id", sa.BigInteger(), nullable=False),
+        sa.Column("user_id", sa.BigInteger(), nullable=True),
+        sa.Column(
+            "field",
+            sa.Enum(
+                "sentiment",
+                "urgency",
+                "topic",
+                name=op.f("ck_tag_correction_field"),
+                native_enum=False,
+                create_constraint=True,
+                length=9,
+            ),
+            nullable=False,
+        ),
+        sa.Column("old_value", sa.String(length=32), nullable=True),
+        sa.Column("new_value", sa.String(length=32), nullable=True),
+        sa.Column("model_id", sa.String(length=128), nullable=True),
+        sa.Column("prompt_version", sa.String(length=32), nullable=True),
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["feedback_id"],
+            ["feedback.id"],
+            name=op.f("fk_tag_correction_feedback_id_feedback"),
+            ondelete="CASCADE",
+        ),
+        sa.ForeignKeyConstraint(
+            ["user_id"],
+            ["app_user.id"],
+            name=op.f("fk_tag_correction_user_id_app_user"),
+            ondelete="SET NULL",
+        ),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_tag_correction")),
+        **TABLE_OPTIONS,
+    )
+    # This index also serves the feedback_id foreign key (its leftmost column),
+    # so MySQL makes no index of its own for it.
+    op.create_index(
+        op.f("ix_tag_correction_feedback_id_created_at"),
+        "tag_correction",
+        ["feedback_id", "created_at"],
+    )
+    op.create_index(
+        op.f("ix_tag_correction_field_created_at"), "tag_correction", ["field", "created_at"]
+    )
+    op.create_index(op.f("ix_tag_correction_user_id"), "tag_correction", ["user_id"])
+
+    op.create_table(
+        "reprocess_log",
+        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("user_id", sa.BigInteger(), nullable=True),
+        sa.Column("filters", sa.JSON(), nullable=False),
+        sa.Column("item_count", sa.Integer(), nullable=False),
+        sa.Column("estimated_cost_usd", sa.Numeric(precision=10, scale=4), nullable=False),
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["user_id"],
+            ["app_user.id"],
+            name=op.f("fk_reprocess_log_user_id_app_user"),
+            ondelete="SET NULL",
+        ),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_reprocess_log")),
+        **TABLE_OPTIONS,
+    )
+    op.create_index(op.f("ix_reprocess_log_user_id"), "reprocess_log", ["user_id"])
+    op.create_index(op.f("ix_reprocess_log_created_at"), "reprocess_log", ["created_at"])
+
+    op.create_table(
+        "weekly_digest",
+        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("week_start", sa.Date(), nullable=False),
+        sa.Column("item_count", sa.Integer(), nullable=False),
+        sa.Column("tagged_count", sa.Integer(), nullable=False),
+        sa.Column("data", sa.JSON(), nullable=False),
+        sa.Column("text", sa.Text(), nullable=False),
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_weekly_digest")),
+        sa.UniqueConstraint("week_start", name=op.f("uq_weekly_digest_week_start")),
+        **TABLE_OPTIONS,
+    )
+
+
+def downgrade() -> None:
+    op.drop_table("weekly_digest")
+    op.drop_table("reprocess_log")
+    op.drop_table("tag_correction")
+```
+
+`apps/api/src/feedback_insights/models.py` (the three new tables):
+
+```python
+class TagCorrection(Base):
+    """One change a person made to an item's tags: who, when, from what to what.
+
+    The model and prompt that produced the replaced tag are copied in, so the
+    corrections show later where each model version is most often wrong, even
+    after the item was reprocessed.
+    """
+
+    __tablename__ = "tag_correction"
+    __table_args__ = (
+        # The item's history, newest first.
+        Index(None, "feedback_id", "created_at"),
+        # "Which field is corrected most, and when": a later report.
+        Index(None, "field", "created_at"),
+        TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    feedback_id: Mapped[int] = mapped_column(ForeignKey("feedback.id", ondelete="CASCADE"))
+    # Kept when the user is deleted: the correction stays a fact.
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("app_user.id", ondelete="SET NULL"), index=True
+    )
+    field: Mapped[CorrectionField] = mapped_column(str_enum(CorrectionField, "field"))
+    # NULL means "none": a topic added has no old value, a removed one no new value,
+    # and an item the AI never tagged has no old sentiment.
+    old_value: Mapped[str | None] = mapped_column(String(32))
+    new_value: Mapped[str | None] = mapped_column(String(32))
+    model_id: Mapped[str | None] = mapped_column(String(128))
+    prompt_version: Mapped[str | None] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class ReprocessLog(Base):
+    """Every reprocessing an admin started: it may cost money (a Bedrock call per
+    ten items), so who, which items and the estimate are kept."""
+
+    __tablename__ = "reprocess_log"
+    __table_args__ = (TABLE_ARGS,)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("app_user.id", ondelete="SET NULL"), index=True
+    )
+    filters: Mapped[dict[str, object]] = mapped_column(JSON)
+    # The items actually put back, not the dry run's count.
+    item_count: Mapped[int] = mapped_column(Integer)
+    estimated_cost_usd: Mapped[Decimal] = mapped_column(Numeric(10, 4))
+    created_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+
+
+class WeeklyDigest(Base):
+    """What changed in one week (Monday to Sunday, UTC, by received_at).
+
+    One row per week: the digest command writes it again when it runs again
+    (a CronJob may run twice), and the latest numbers win.
+    """
+
+    __tablename__ = "weekly_digest"
+    __table_args__ = (TABLE_ARGS,)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    week_start: Mapped[date] = mapped_column(Date, unique=True)
+    item_count: Mapped[int] = mapped_column(Integer)
+    tagged_count: Mapped[int] = mapped_column(Integer)
+    # The numbers behind the text, for the dashboard's own rendering.
+    data: Mapped[dict[str, object]] = mapped_column(JSON)
+    text: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    updated_at: Mapped[datetime] = mapped_column(DateTime)
+```
+
+`apps/api/src/feedback_insights/vocabulary.py` (excerpt):
+
+```python
+class CorrectionField(StrEnum):
+    """What a person changed on an item: one correction row per changed field,
+    and one per topic added or removed."""
+
+    SENTIMENT = "sentiment"
+    URGENCY = "urgency"
+    TOPIC = "topic"
+```
+
+`apps/api/src/feedback_insights/feedback/corrections.py`:
+
+```python
+"""A person's correction of an item's tags.
+
+The request carries the whole tag set (sentiment, urgency, topics), as the person
+sees it after editing; only the differences are written, one `tag_correction` row
+each. The item is then `human_reviewed`: the worker's writes all require
+`human_reviewed = false`, so the AI never overwrites it, and a reprocessing never
+selects it.
+
+Topics keep who chose them: a topic the AI set and the person kept stays `ai`,
+with the AI's confidence; one the person added is `human`. The item-level flag is
+the lock, `source` is the history.
+"""
+
+import logging
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+
+from sqlalchemy import Engine, select
+from sqlalchemy.orm import Session
+
+from feedback_insights.metrics import TAG_CORRECTIONS
+from feedback_insights.models import Feedback, FeedbackTopic, TagCorrection, Topic
+from feedback_insights.vocabulary import (
+    CorrectionField,
+    Sentiment,
+    Status,
+    TopicCode,
+    TopicSource,
+    Urgency,
+)
+
+audit = logging.getLogger("audit")
+
+
+class ItemNotFoundError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class NewTags:
+    sentiment: Sentiment
+    urgency: Urgency
+    topics: frozenset[TopicCode]
+
+
+def correct_tags(
+    engine: Engine, item_id: int, tags: NewTags, *, user_id: int, now: datetime
+) -> list[TagCorrection]:
+    """Apply a correction and commit. Returns the changes written (maybe none).
+
+    Its own session, in READ COMMITTED as in the worker: under REPEATABLE READ the
+    locking reads and the topic deletes below would also lock the gaps between
+    other items' topic rows, and a worker writing a neighbour could deadlock with
+    us. (The request's session cannot be switched: the login check has already
+    used its connection, and SQLAlchemy then ignores a new isolation level.)
+    """
+    rc_engine = engine.execution_options(isolation_level="READ COMMITTED")
+    with Session(rc_engine, expire_on_commit=False) as db:
+        return _correct(db, item_id, tags, user_id=user_id, now=now)
+
+
+def _correct(
+    db: Session, item_id: int, tags: NewTags, *, user_id: int, now: datetime
+) -> list[TagCorrection]:
+    # The item's row lock orders us with the worker: its write takes the same
+    # row first. If it committed before us, we see (and log) its tags; if we
+    # commit first, its write finds human_reviewed and changes nothing.
+    item = db.scalar(
+        select(Feedback)
+        .where(Feedback.id == item_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if item is None:
+        raise ItemNotFoundError
+    links = db.execute(
+        select(FeedbackTopic, Topic.code)
+        .join(Topic)
+        .where(FeedbackTopic.feedback_id == item_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    current = {TopicCode(code): link for link, code in links}
+
+    changes: list[TagCorrection] = []
+
+    def record(field: CorrectionField, old: StrEnum | None, new: StrEnum | None) -> None:
+        changes.append(
+            TagCorrection(
+                feedback_id=item_id,
+                user_id=user_id,
+                field=field,
+                old_value=old.value if old is not None else None,
+                new_value=new.value if new is not None else None,
+                # The version that produced the tag being replaced: which model
+                # and prompt the person disagreed with.
+                model_id=item.model_id,
+                prompt_version=item.prompt_version,
+                created_at=now,
+            )
+        )
+
+    if item.sentiment != tags.sentiment:
+        record(CorrectionField.SENTIMENT, item.sentiment, tags.sentiment)
+        item.sentiment = tags.sentiment
+        # A person gives no score, and the AI's score belonged to the AI's
+        # sentiment: -0.8 next to "positive" would be a wrong number.
+        item.sentiment_score = None
+    if item.urgency != tags.urgency:
+        record(CorrectionField.URGENCY, item.urgency, tags.urgency)
+        item.urgency = tags.urgency
+
+    for code in sorted(current.keys() - tags.topics):
+        record(CorrectionField.TOPIC, code, None)
+        db.delete(current[code])
+    added = sorted(tags.topics - current.keys())
+    if added:
+        topic_ids = {
+            code: topic_id
+            for code, topic_id in db.execute(
+                select(Topic.code, Topic.id).where(Topic.code.in_(added))
+            )
+        }
+        for code in added:
+            record(CorrectionField.TOPIC, None, code)
+            db.add(
+                FeedbackTopic(
+                    feedback_id=item_id,
+                    topic_id=topic_ids[code],
+                    source=TopicSource.HUMAN,
+                    confidence=None,
+                )
+            )
+
+    # Set even when nothing changed: the person looked and agreed, and from now
+    # on the AI must not change the tags.
+    item.human_reviewed = True
+    if item.status is not Status.DONE:
+        # A new, queued or failed item now has tags. `done` also keeps the
+        # dispatcher from sending a new item (its pick does not look at
+        # human_reviewed) and the list from showing it as waiting.
+        item.status = Status.DONE
+        item.status_changed_at = now
+    item.last_error = None
+    db.add_all(changes)
+    db.commit()
+
+    for change in changes:
+        TAG_CORRECTIONS.labels(change.field.value).inc()
+    audit.info(
+        "tags corrected",
+        extra={
+            "actorId": user_id,
+            "feedbackId": item_id,
+            "changes": len(changes),
+            "fields": sorted({c.field.value for c in changes}),
+        },
+    )
+    return changes
+```
+
+`apps/api/src/feedback_insights/routes/feedback.py` (the two correction routes):
+
+```python
+# --- human correction ---------------------------------------------------------------
+
+
+class TagsIn(ApiModel):
+    """The whole tag set as the person leaves it, not a list of changes: the
+    request then says what the item should look like, and sending it twice
+    changes nothing the second time."""
+
+    sentiment: Sentiment
+    urgency: Urgency
+    # Zero to three, as the AI may give: the filters and the digest count the
+    # same kind of tag set whoever set it.
+    topics: list[TopicCode] = Field(max_length=MAX_TOPICS)
+
+    @field_validator("topics")
+    @classmethod
+    def _unique(cls, topics: list[TopicCode]) -> list[TopicCode]:
+        if len(topics) != len(set(topics)):
+            raise ValueError("a topic is listed twice")
+        return topics
+
+
+class CorrectionOut(ApiModel):
+    id: int
+    field: CorrectionField
+    old_value: str | None
+    new_value: str | None
+    # The model and prompt whose tag was replaced (None: the AI never tagged it).
+    model_id: str | None
+    prompt_version: str | None
+    # None once the user is deleted.
+    username: str | None
+    created_at: UtcDatetime
+
+
+@router.put("/{feedback_id}/tags")
+def correct_feedback_tags(
+    request: Request, feedback_id: int, body: TagsIn, user: CurrentUser, db: Db, now: Now
+) -> FeedbackDetailOut:
+    try:
+        correct_tags(
+            request.app.state.engine,
+            feedback_id,
+            NewTags(sentiment=body.sentiment, urgency=body.urgency, topics=frozenset(body.topics)),
+            user_id=user.id,
+            now=now,
+        )
+    except ItemNotFoundError:
+        raise ApiError(404, "not_found", "No such feedback item.") from None
+    # Read back what is stored. The request's session may still hold a
+    # REPEATABLE READ snapshot from before the correction (the login check read
+    # the user): ending its transaction lets the read below see the commit.
+    db.rollback()
+    return get_feedback(feedback_id, user, db)
+
+
+@router.get("/{feedback_id}/corrections")
+def list_corrections(feedback_id: int, user: CurrentUser, db: Db) -> list[CorrectionOut]:
+    if db.get(Feedback, feedback_id) is None:
+        raise ApiError(404, "not_found", "No such feedback item.")
+    rows = db.execute(
+        select(TagCorrection, User.username)
+        .outerjoin(User, User.id == TagCorrection.user_id)
+        .where(TagCorrection.feedback_id == feedback_id)
+        .order_by(TagCorrection.created_at.desc(), TagCorrection.id.desc())
+    ).all()
+    return [
+        CorrectionOut(
+            id=c.id,
+            field=c.field,
+            old_value=c.old_value,
+            new_value=c.new_value,
+            model_id=c.model_id,
+            prompt_version=c.prompt_version,
+            username=username,
+            created_at=c.created_at,
+        )
+        for c, username in rows
+    ]
+```
+
+`apps/api/src/feedback_insights/routes/feedback.py` (the versions a reprocessing can choose from):
+
+```python
+class TagVersionOut(ApiModel):
+    model_id: str
+    prompt_version: str | None
+    # Items tagged by this version, and those of them a reprocessing would take
+    # (done or failed, not reviewed by a person).
+    items: int
+    reprocessable: int
+
+
+@lists_router.get("/tag-versions")
+def list_tag_versions(user: CurrentUser, db: Db) -> list[TagVersionOut]:
+    """Which model and prompt versions tagged the items: what a reprocessing can
+    choose from. A full scan; a reprocessing is rare and the table is small."""
+    reprocessable = func.sum(
+        case(
+            (
+                Feedback.human_reviewed.is_(False)
+                & Feedback.status.in_((Status.DONE, Status.FAILED)),
+                1,
+            ),
+            else_=0,
+        )
+    )
+    rows = db.execute(
+        select(Feedback.model_id, Feedback.prompt_version, func.count(), reprocessable)
+        .where(Feedback.model_id.is_not(None))
+        .group_by(Feedback.model_id, Feedback.prompt_version)
+        .order_by(Feedback.model_id, Feedback.prompt_version)
+    ).all()
+    return [
+        TagVersionOut(
+            model_id=model_id,
+            prompt_version=prompt_version,
+            items=count,
+            reprocessable=int(ready or 0),
+        )
+        for model_id, prompt_version, count, ready in rows
+        # Never None (the WHERE above); the check tells the type checker so.
+        if model_id is not None
+    ]
+```
+
+`apps/api/src/feedback_insights/feedback/query.py` (the two new filter fields):
+
+```python
+    # Which model and prompt tagged the item: a reprocessing after a prompt
+    # change picks the items of the old version.
+    model_ids: tuple[str, ...] = ()
+    prompt_versions: tuple[str, ...] = ()
+```
+
+`apps/api/src/feedback_insights/feedback/query.py` (their conditions):
+
+```python
+    if f.model_ids:
+        conditions.append(Feedback.model_id.in_(f.model_ids))
+    if f.prompt_versions:
+        conditions.append(Feedback.prompt_version.in_(f.prompt_versions))
+```
+
+`apps/api/src/feedback_insights/feedback/reprocess.py`:
+
+```python
+"""Reprocessing: an admin puts selected items back for tagging.
+
+After a new prompt or model, the items an older version tagged are put back to
+`new`, the worker's outbox: the dispatcher sends them, and the worker replaces the
+AI's tags (never a person's). Nothing is sent from the api, so there is one
+sending path and the api needs no queue permission.
+
+The selection is the list's filter plus two fixed conditions: not reviewed by a
+person (the AI never overwrites a correction), and `done` or `failed` (an item in
+flight gets its tags anyway). The dry run and the real run use the same
+selection, so the estimate is for exactly the items that would go back.
+"""
+
+import logging
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, cast
+
+from sqlalchemy import ColumnElement, CursorResult, Engine, Row, func, select, text, update
+from sqlalchemy.orm import Session
+
+from feedback_insights.ai.estimate import Estimate, estimate
+from feedback_insights.ai.schema import ItemIn
+from feedback_insights.feedback.query import FeedbackFilter, build_conditions
+from feedback_insights.metrics import REPROCESSED_ITEMS
+from feedback_insights.models import Feedback, ReprocessLog
+from feedback_insights.settings import Settings
+from feedback_insights.vocabulary import Channel, Status
+
+audit = logging.getLogger("audit")
+
+# A named MySQL lock, as for imports: one reprocessing at a time across every api
+# copy. Two at once would not corrupt anything (the row locks order them), but
+# each would report and log a count the other one changed.
+LOCK_NAME = "feedback_insights_reprocess"
+REPROCESSABLE = (Status.DONE, Status.FAILED)
+
+
+class ReprocessBusyError(Exception):
+    """Another reprocessing holds the lock."""
+
+
+class TooManyItemsError(Exception):
+    def __init__(self, count: int, limit: int) -> None:
+        super().__init__(f"{count} items selected, at most {limit} allowed")
+        self.count = count
+        self.limit = limit
+
+
+@dataclass(frozen=True)
+class DryRun:
+    count: int
+    # None when the count is over the limit: the run would be refused anyway,
+    # and the texts of an unbounded selection are not read.
+    estimate: Estimate | None
+
+
+@dataclass(frozen=True)
+class Queued:
+    queued: int
+    estimate: Estimate
+
+
+def selection(f: FeedbackFilter) -> list[ColumnElement[bool]]:
+    return [
+        *build_conditions(f),
+        Feedback.human_reviewed.is_(False),
+        Feedback.status.in_(REPROCESSABLE),
+    ]
+
+
+def _items(rows: Sequence[Row[int, str, Channel, str | None]]) -> list[ItemIn]:
+    return [
+        ItemIn(id=str(item_id), text=text_, channel=channel, product=product)
+        for item_id, text_, channel, product in rows
+    ]
+
+
+_ITEM_COLUMNS = (Feedback.id, Feedback.text, Feedback.channel, Feedback.product)
+
+
+def dry_run(db: Session, f: FeedbackFilter, settings: Settings) -> DryRun:
+    """Count and estimate; changes nothing and takes no lock."""
+    count = db.scalar(select(func.count()).select_from(Feedback).where(*selection(f))) or 0
+    if count > settings.reprocess_max_items:
+        return DryRun(count=count, estimate=None)
+    rows = db.execute(select(*_ITEM_COLUMNS).where(*selection(f))).all()
+    return DryRun(count=count, estimate=estimate(_items(rows), settings))
+
+
+def reprocess(
+    engine: Engine, f: FeedbackFilter, settings: Settings, *, user_id: int, now: datetime
+) -> Queued:
+    """Select again, lock, put back. Never trusts an earlier dry run's count: an
+    item may have been corrected or picked up since.
+
+    Raises ReprocessBusyError and TooManyItemsError (nothing changed then).
+    """
+    # GET_LOCK belongs to one connection (see imports/service.py): everything
+    # runs on this one, and the lock is released on it.
+    with engine.connect() as conn:
+        got_lock = conn.execute(text("SELECT GET_LOCK(:name, 0)"), {"name": LOCK_NAME}).scalar()
+        conn.commit()
+        if got_lock != 1:
+            raise ReprocessBusyError
+        try:
+            # READ COMMITTED: the locking read below then locks only the rows it
+            # selects, not the gaps around them, so imports and the dispatcher
+            # are not blocked meanwhile. Set between transactions; the pool
+            # resets it when the connection is returned.
+            conn.execution_options(isolation_level="READ COMMITTED")
+            with Session(bind=conn) as db:
+                result = _locked_reprocess(db, f, settings, user_id=user_id, now=now)
+        finally:
+            conn.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": LOCK_NAME})
+            conn.commit()
+
+    REPROCESSED_ITEMS.inc(result.queued)
+    audit.info(
+        "reprocessing started",
+        extra={
+            "actorId": user_id,
+            "queued": result.queued,
+            "estimatedCostUsd": result.estimate.cost_usd,
+            "modelId": result.estimate.model_id,
+            "filters": f.as_log(),
+        },
+    )
+    return result
+
+
+def _locked_reprocess(
+    db: Session, f: FeedbackFilter, settings: Settings, *, user_id: int, now: datetime
+) -> Queued:
+    rows = db.execute(select(*_ITEM_COLUMNS).where(*selection(f)).with_for_update()).all()
+    if len(rows) > settings.reprocess_max_items:
+        db.rollback()
+        raise TooManyItemsError(len(rows), settings.reprocess_max_items)
+    ids = [item_id for item_id, *_ in rows]
+    queued = 0
+    if ids:
+        # The same fixed conditions again: the rows are locked, so this is the
+        # same set, and the count returned is what really went back.
+        updated = db.execute(
+            update(Feedback)
+            .where(
+                Feedback.id.in_(ids),
+                Feedback.human_reviewed.is_(False),
+                Feedback.status.in_(REPROCESSABLE),
+            )
+            .values(status=Status.NEW, status_changed_at=now, last_error=None)
+            .execution_options(synchronize_session=False)
+        )
+        queued = cast(CursorResult[Any], updated).rowcount
+    plan = estimate(_items(rows), settings)
+    db.add(
+        ReprocessLog(
+            user_id=user_id,
+            filters=f.as_log(),
+            item_count=queued,
+            estimated_cost_usd=Decimal(str(plan.cost_usd)),
+            created_at=now,
+        )
+    )
+    db.commit()
+    return Queued(queued=queued, estimate=plan)
+```
+
+`apps/api/src/feedback_insights/routes/reprocess.py`:
+
+```python
+"""Reprocessing, admins only: put selected items back for tagging.
+
+Two steps, as for a paid eval: `confirm: false` counts and estimates the cost and
+changes nothing; `confirm: true` selects again, puts the items back and returns
+how many really went back. The filter fields are the list's, in JSON (plural
+names, as in the export log).
+"""
+
+from datetime import datetime
+from typing import Annotated
+
+from fastapi import APIRouter, Request
+from pydantic import Field, StringConstraints
+
+from feedback_insights.api_models import ApiModel, naive_utc
+from feedback_insights.auth.deps import Admin, Db, Now
+from feedback_insights.errors import ApiError
+from feedback_insights.feedback.query import FeedbackFilter, SearchTermsError, with_search
+from feedback_insights.feedback.reprocess import (
+    ReprocessBusyError,
+    TooManyItemsError,
+    dry_run,
+    reprocess,
+)
+from feedback_insights.settings import Settings
+from feedback_insights.vocabulary import Channel, Sentiment, Status, TopicCode, Urgency
+
+router = APIRouter(prefix="/reprocess", tags=["reprocess"])
+
+
+class ReprocessIn(ApiModel):
+    received_from: datetime | None = Field(default=None, alias="from")
+    received_to: datetime | None = Field(default=None, alias="to")
+    channels: tuple[Channel, ...] = ()
+    products: tuple[Annotated[str, StringConstraints(max_length=100)], ...] = ()
+    sentiments: tuple[Sentiment, ...] = ()
+    urgencies: tuple[Urgency, ...] = ()
+    # Only done and failed items are ever taken; another status selects nothing.
+    statuses: tuple[Status, ...] = ()
+    topics: tuple[TopicCode, ...] = ()
+    mismatch: bool = False
+    q: str | None = Field(default=None, max_length=200)
+    model_ids: tuple[Annotated[str, StringConstraints(max_length=128)], ...] = ()
+    prompt_versions: tuple[Annotated[str, StringConstraints(max_length=32)], ...] = ()
+    # No humanReviewed field: reviewed items are never taken, and extra="forbid"
+    # refuses an attempt to ask for them.
+    confirm: bool = False
+
+    def as_filter(self) -> FeedbackFilter:
+        return with_search(
+            FeedbackFilter(
+                received_from=naive_utc(self.received_from),
+                received_to=naive_utc(self.received_to),
+                channels=self.channels,
+                products=self.products,
+                sentiments=self.sentiments,
+                urgencies=self.urgencies,
+                statuses=self.statuses,
+                topics=self.topics,
+                mismatch=self.mismatch,
+                q=self.q,
+                model_ids=self.model_ids,
+                prompt_versions=self.prompt_versions,
+            )
+        )
+
+
+class EstimateOut(ApiModel):
+    items: int
+    calls: int
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float
+    model_id: str
+
+
+class ReprocessOut(ApiModel):
+    confirmed: bool
+    # The dry run: items selected now. The real run: items really put back.
+    count: int
+    max_items: int
+    # None in a dry run over max_items (the real run would be refused).
+    estimate: EstimateOut | None
+
+
+def _estimate_out(value: object) -> EstimateOut | None:
+    return EstimateOut.model_validate(value, from_attributes=True) if value else None
+
+
+@router.post("")
+def start_reprocess(
+    request: Request, body: ReprocessIn, admin: Admin, db: Db, now: Now
+) -> ReprocessOut:
+    settings: Settings = request.app.state.settings
+    try:
+        f = body.as_filter()
+    except SearchTermsError as exc:
+        raise ApiError(422, "bad_search", str(exc)) from None
+    limit = settings.reprocess_max_items
+
+    if not body.confirm:
+        plan = dry_run(db, f, settings)
+        return ReprocessOut(
+            confirmed=False,
+            count=plan.count,
+            max_items=limit,
+            estimate=_estimate_out(plan.estimate),
+        )
+
+    try:
+        result = reprocess(request.app.state.engine, f, settings, user_id=admin.id, now=now)
+    except ReprocessBusyError:
+        raise ApiError(409, "reprocess_busy", "Another reprocessing is running.") from None
+    except TooManyItemsError as exc:
+        raise ApiError(
+            422,
+            "too_many_items",
+            f"{exc.count} items selected; at most {exc.limit} can be reprocessed at once."
+            " Narrow the filter.",
+        ) from None
+    return ReprocessOut(
+        confirmed=True,
+        count=result.queued,
+        max_items=limit,
+        estimate=_estimate_out(result.estimate),
+    )
+```
+
+`apps/api/src/feedback_insights/ai/estimate.py`:
+
+```python
+"""What tagging some items would cost, without calling anything.
+
+One estimate for the eval command and the admin's reprocessing, so both show the
+same number for the same items. The texts are masked first when masking is on,
+as the provider would receive them.
+"""
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from feedback_insights.ai.masking import mask_pii
+from feedback_insights.ai.schema import ItemIn, Usage
+from feedback_insights.settings import AiSettings
+
+FAKE_MODEL_ID = "fake"
+
+
+@dataclass(frozen=True)
+class Estimate:
+    items: int
+    calls: int
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float
+    model_id: str
+
+    def as_json(self) -> dict[str, object]:
+        return {
+            "items": self.items,
+            "calls": self.calls,
+            "inputTokens": self.input_tokens,
+            "outputTokens": self.output_tokens,
+            "costUsd": self.cost_usd,
+            "modelId": self.model_id,
+        }
+
+
+def cost_usd(usage: Usage, settings: AiSettings) -> float:
+    return round(
+        usage.input_tokens / 1e6 * settings.bedrock_price_input_per_mtok
+        + usage.output_tokens / 1e6 * settings.bedrock_price_output_per_mtok,
+        4,
+    )
+
+
+def estimate(items: Sequence[ItemIn], settings: AiSettings) -> Estimate:
+    if settings.ai_provider == "fake":
+        # The fake provider uses no tokens and costs nothing; the calls are
+        # still counted, so the shape of the answer is the same.
+        return Estimate(
+            items=len(items),
+            calls=math.ceil(len(items) / settings.ai_batch_size),
+            input_tokens=0,
+            output_tokens=0,
+            cost_usd=0.0,
+            model_id=FAKE_MODEL_ID,
+        )
+    # Imported here: the bedrock module pulls in botocore, which the fake
+    # provider's processes never need.
+    from feedback_insights.ai.bedrock import estimate_usage
+
+    sent = (
+        [i.model_copy(update={"text": mask_pii(i.text)}) for i in items]
+        if settings.mask_pii
+        else list(items)
+    )
+    usage = estimate_usage(sent, settings.ai_batch_size, settings.bedrock_model_id)
+    return Estimate(
+        items=len(items),
+        calls=usage.calls,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cost_usd=cost_usd(usage, settings),
+        model_id=settings.bedrock_model_id,
+    )
+```
+
+`apps/api/src/feedback_insights/settings.py` (the new setting):
+
+```python
+    # The most items one reprocessing may put back. With Bedrock every ten items
+    # are a paid call (about $0.04 per 1,000 with Nova Lite); a filter left empty
+    # by mistake must not send the whole table. Also bounds the dry run's
+    # estimate, which reads the selected texts.
+    reprocess_max_items: int = Field(default=5_000, ge=1, le=100_000)
+```
+
+`apps/api/src/feedback_insights/digest/compute.py`:
+
+```python
+"""The numbers of one week's digest, and writing the digest.
+
+A week is Monday 00:00 to the next Monday 00:00, UTC, by `received_at`: when the
+customer wrote, not when the item was imported or tagged, so a late import still
+lands in its own week. Every number counts tagged items only (`done`), with the
+tags as they stand, a person's corrections included.
+
+Each week is compared with the average of the four weeks before it. Weeks before
+the first item are not counted as zeros: the first weeks of the data would
+otherwise all look like a jump.
+"""
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import Connection, Engine, text
+from sqlalchemy.dialects.mysql import insert
+
+from feedback_insights.digest.text import write_text
+from feedback_insights.models import WeeklyDigest
+from feedback_insights.vocabulary import TOPIC_LABELS, Sentiment, TopicCode
+
+BASELINE_WEEKS = 4
+WEEK = timedelta(days=7)
+
+# The bucket of an item: 0..3 are the baseline weeks, 4 is the week itself.
+_BUCKET = "FLOOR(TIMESTAMPDIFF(SECOND, :start, f.received_at) / 604800)"
+_WINDOW = "f.received_at >= :start AND f.received_at < :end"
+
+_ITEMS = text(
+    f"SELECT {_BUCKET} AS w, COUNT(*), SUM(f.status = 'done' AND f.sentiment IS NOT NULL),"  # noqa: S608  # fixed SQL
+    " SUM(f.status = 'done' AND f.urgency = 'high'),"
+    " SUM(f.status = 'done' AND ((f.rating >= 4 AND f.sentiment = 'negative')"
+    " OR (f.rating <= 2 AND f.sentiment = 'positive')))"
+    f" FROM feedback f WHERE {_WINDOW} GROUP BY w"
+)
+_SENTIMENTS = text(
+    f"SELECT {_BUCKET} AS w, f.sentiment, COUNT(*) FROM feedback f"  # noqa: S608  # fixed SQL
+    f" WHERE {_WINDOW} AND f.status = 'done' AND f.sentiment IS NOT NULL"
+    " GROUP BY w, f.sentiment"
+)
+_TOPICS = text(
+    f"SELECT {_BUCKET} AS w, t.code, COUNT(*), SUM(f.sentiment = 'negative')"  # noqa: S608  # fixed SQL
+    " FROM feedback f JOIN feedback_topic ft ON ft.feedback_id = f.id"
+    " JOIN topic t ON t.id = ft.topic_id"
+    f" WHERE {_WINDOW} AND f.status = 'done' AND f.sentiment IS NOT NULL"
+    " GROUP BY w, t.code"
+)
+# Corrections made during the week (an activity), whatever week the item is from.
+_CORRECTIONS = text(
+    "SELECT COUNT(*) FROM tag_correction WHERE created_at >= :week AND created_at < :end"
+)
+# Any item at all before the window's week: is a baseline week before the data?
+_FIRST_ITEM = text("SELECT MIN(received_at) FROM feedback")
+
+
+def week_start(day: date) -> date:
+    """The Monday of the ISO week that contains the day."""
+    return day - timedelta(days=day.weekday())
+
+
+def last_full_week(today: date) -> date:
+    return week_start(today) - WEEK
+
+
+def _ratio(part: float, whole: float) -> float | None:
+    return round(part / whole, 3) if whole else None
+
+
+def _change_pct(value: float, baseline: float | None) -> float | None:
+    if not baseline:
+        return None
+    return round((value - baseline) / baseline * 100, 1)
+
+
+@dataclass(frozen=True)
+class Digest:
+    week_start: date
+    items: int
+    tagged: int
+    data: dict[str, Any]
+    text: str
+
+
+def compute(conn: Connection, monday: date) -> Digest:
+    start = datetime.combine(monday - BASELINE_WEEKS * WEEK, datetime.min.time())
+    week = datetime.combine(monday, datetime.min.time())
+    end = week + WEEK
+    params = {"start": start, "end": end}
+
+    first: datetime | None = conn.execute(_FIRST_ITEM).scalar()
+    # Baseline weeks that begin before the first item ever received are left out.
+    baseline = [
+        w for w in range(BASELINE_WEEKS) if first is not None and start + (w + 1) * WEEK > first
+    ]
+    weeks = len(baseline)
+
+    items: dict[int, int] = defaultdict(int)
+    tagged: dict[int, int] = defaultdict(int)
+    high: dict[int, int] = defaultdict(int)
+    mismatch = 0
+    for w, count, done, high_count, mismatched in conn.execute(_ITEMS, params):
+        items[int(w)] = int(count)
+        tagged[int(w)] = int(done or 0)
+        high[int(w)] = int(high_count or 0)
+        if int(w) == BASELINE_WEEKS:
+            mismatch = int(mismatched or 0)
+
+    sentiments: dict[tuple[int, str], int] = defaultdict(int)
+    for w, sentiment, count in conn.execute(_SENTIMENTS, params):
+        sentiments[int(w), sentiment] = int(count)
+
+    topic_counts: dict[tuple[int, str], int] = defaultdict(int)
+    topic_negative: dict[str, int] = defaultdict(int)
+    for w, code, count, negative in conn.execute(_TOPICS, params):
+        topic_counts[int(w), code] = int(count)
+        if int(w) == BASELINE_WEEKS:
+            topic_negative[code] = int(negative or 0)
+
+    corrections = conn.execute(_CORRECTIONS, {"week": week, "end": end}).scalar() or 0
+
+    now = BASELINE_WEEKS
+    base_tagged = sum(tagged[w] for w in baseline)
+
+    def average(values: dict[int, int]) -> float | None:
+        return round(sum(values[w] for w in baseline) / weeks, 1) if weeks else None
+
+    sentiment_data = {}
+    for s in Sentiment:
+        share = _ratio(sentiments[now, s.value], tagged[now])
+        base_share = _ratio(sum(sentiments[w, s.value] for w in baseline), base_tagged)
+        sentiment_data[s.value] = {
+            "count": sentiments[now, s.value],
+            "share": share,
+            "baselineShare": base_share,
+            "changePoints": (
+                round((share - base_share) * 100, 1)
+                if share is not None and base_share is not None
+                else None
+            ),
+        }
+
+    topics: list[dict[str, Any]] = []
+    for code in TopicCode:
+        count = topic_counts[now, code.value]
+        base = (
+            round(sum(topic_counts[w, code.value] for w in baseline) / weeks, 1) if weeks else None
+        )
+        topics.append(
+            {
+                "code": code.value,
+                "label": TOPIC_LABELS[code],
+                "count": count,
+                "baselineAverage": base,
+                "changePct": _change_pct(count, base),
+                "negativeShare": _ratio(topic_negative[code.value], count),
+            }
+        )
+    topics.sort(key=lambda t: (-t["count"], t["code"]))
+
+    high_base = average(high)
+    data: dict[str, Any] = {
+        "weekStart": monday.isoformat(),
+        "weekEnd": (monday + WEEK - timedelta(days=1)).isoformat(),
+        "baselineWeeks": weeks,
+        "items": items[now],
+        "tagged": tagged[now],
+        "taggedShare": _ratio(tagged[now], items[now]),
+        "sentiment": sentiment_data,
+        "topics": topics,
+        "highUrgency": {
+            "count": high[now],
+            "baselineAverage": high_base,
+            "changePct": _change_pct(high[now], high_base),
+        },
+        "mismatch": mismatch,
+        "corrections": int(corrections),
+    }
+    return Digest(
+        week_start=monday,
+        items=items[now],
+        tagged=tagged[now],
+        data=data,
+        text=write_text(data),
+    )
+
+
+def write(engine: Engine, monday: date, now: datetime) -> Digest:
+    """Compute one week and store it; a second run for the same week replaces
+    the first (the latest data wins), so a CronJob that runs twice is harmless."""
+    with engine.begin() as conn:
+        digest = compute(conn, monday)
+        stmt = insert(WeeklyDigest).values(
+            week_start=digest.week_start,
+            item_count=digest.items,
+            tagged_count=digest.tagged,
+            data=digest.data,
+            text=digest.text,
+            created_at=now,
+            updated_at=now,
+        )
+        conn.execute(
+            stmt.on_duplicate_key_update(
+                item_count=stmt.inserted.item_count,
+                tagged_count=stmt.inserted.tagged_count,
+                data=stmt.inserted.data,
+                text=stmt.inserted.text,
+                updated_at=stmt.inserted.updated_at,
+            )
+        )
+    return digest
+```
+
+`apps/api/src/feedback_insights/digest/text.py`:
+
+```python
+"""The digest's sentences, written from its numbers by templates.
+
+No model writes them (the brief planned an AI digest; it is postponed, see the
+notes, A7). Every sentence states a number from `data`, so the text can be
+checked against the numbers, and the same numbers always give the same text.
+"""
+
+from datetime import date
+from typing import Any
+
+# A topic is worth a sentence only with enough items, in the week or on average
+# before it: "up 300% (4 vs 1)" is noise, not a trend.
+MIN_TOPIC_ITEMS = 10
+# And only when it moved at least this much against its average.
+MIN_CHANGE_PCT = 20.0
+# At most this many moving topics, the largest changes first.
+MAX_MOVERS = 3
+# Under this share of tagged items, the week is not finished.
+MIN_TAGGED_SHARE = 0.9
+
+
+def _n(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _pct(share: float) -> str:
+    return f"{round(share * 100)}%"
+
+
+def _avg(value: float) -> str:
+    # 12.0 -> "12", 12.5 -> "12.5"
+    return f"{value:g}"
+
+
+def _movers(topics: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    moving = [
+        t
+        for t in topics
+        if t["changePct"] is not None
+        and max(t["count"], t["baselineAverage"] or 0) >= MIN_TOPIC_ITEMS
+        and abs(t["changePct"]) >= MIN_CHANGE_PCT
+    ]
+    moving.sort(key=lambda t: (-abs(t["changePct"]), t["code"]))
+    return moving[:MAX_MOVERS]
+
+
+def write_text(data: dict[str, Any]) -> str:
+    week = date.fromisoformat(data["weekStart"])
+    lines = [
+        f"Week of {week.day} {week:%b %Y}: {_n(data['items'], 'feedback item')},"
+        f" {data['tagged']} tagged."
+    ]
+    if data["items"] == 0:
+        return lines[0]
+    if data["taggedShare"] is not None and data["taggedShare"] < MIN_TAGGED_SHARE:
+        lines.append(
+            f"Only {_pct(data['taggedShare'])} of this week's items are tagged yet;"
+            " the numbers may still change."
+        )
+    if data["tagged"] == 0:
+        return "\n".join(lines)
+    compare = data["baselineWeeks"] > 0
+    if not compare:
+        lines.append("There are no earlier weeks to compare with.")
+
+    negative = data["sentiment"]["negative"]
+    positive = data["sentiment"]["positive"]
+    sentence = f"Sentiment: {_pct(negative['share'])} negative, {_pct(positive['share'])} positive"
+    if compare and negative["changePoints"] is not None:
+        points = negative["changePoints"]
+        direction = "up" if points > 0 else "down"
+        sentence += (
+            f"; negative {direction} {abs(points):g} points on the"
+            f" {data['baselineWeeks']}-week average ({_pct(negative['baselineShare'])})"
+            if points
+            else f"; negative the same as the {data['baselineWeeks']}-week average"
+        )
+    lines.append(sentence + ".")
+
+    if compare:
+        movers = _movers(data["topics"])
+        for t in movers:
+            direction = "up" if t["changePct"] > 0 else "down"
+            lines.append(
+                f"{t['label']} {direction} {abs(t['changePct']):g}%:"
+                f" {_n(t['count'], 'item')} against an average of {_avg(t['baselineAverage'])}"
+                f" ({_pct(t['negativeShare'] or 0)} of them negative)."
+            )
+        if not movers:
+            lines.append(f"No larger topic moved by {MIN_CHANGE_PCT:g}% or more.")
+
+    top = [t for t in data["topics"] if t["count"] > 0][:3]
+    if top:
+        lines.append(
+            "Most mentioned: " + ", ".join(f"{t['label']} ({t['count']})" for t in top) + "."
+        )
+
+    high = data["highUrgency"]
+    sentence = _n(high["count"], "high-urgency item")
+    if compare and high["baselineAverage"] is not None:
+        sentence += f" (average {_avg(high['baselineAverage'])})"
+    lines.append(sentence + ".")
+
+    if data["mismatch"]:
+        lines.append(f"{_n(data['mismatch'], 'item')} where the stars and the text disagree.")
+    if data["corrections"]:
+        lines.append(f"{_n(data['corrections'], 'tag')} corrected by people this week.")
+    return "\n".join(lines)
+```
+
+`apps/api/src/feedback_insights/routes/digests.py`:
+
+```python
+"""The weekly digests, for analysts and admins. Read-only: the `digest` command
+writes them."""
+
+from datetime import date
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Query
+from sqlalchemy import select
+
+from feedback_insights.api_models import ApiModel, UtcDatetime
+from feedback_insights.auth.deps import CurrentUser, Db
+from feedback_insights.digest.compute import week_start
+from feedback_insights.errors import ApiError
+from feedback_insights.models import WeeklyDigest
+
+router = APIRouter(prefix="/digests", tags=["digests"])
+
+
+class DigestOut(ApiModel):
+    week_start: date
+    item_count: int
+    tagged_count: int
+    # The numbers behind the text (see digest/compute.py), for the dashboard.
+    data: dict[str, Any]
+    text: str
+    # When it was last written: a digest of the current data may be rewritten.
+    updated_at: UtcDatetime
+
+
+def _out(row: WeeklyDigest) -> DigestOut:
+    return DigestOut(
+        week_start=row.week_start,
+        item_count=row.item_count,
+        tagged_count=row.tagged_count,
+        data=row.data,
+        text=row.text,
+        updated_at=row.updated_at,
+    )
+
+
+@router.get("")
+def list_digests(
+    user: CurrentUser, db: Db, limit: Annotated[int, Query(ge=1, le=104)] = 12
+) -> list[DigestOut]:
+    rows = db.scalars(select(WeeklyDigest).order_by(WeeklyDigest.week_start.desc()).limit(limit))
+    return [_out(r) for r in rows]
+
+
+@router.get("/{day}")
+def get_digest(day: date, user: CurrentUser, db: Db) -> DigestOut:
+    """Any day of the week will do: the frontend can ask for "the week of this
+    date" without computing the Monday itself."""
+    row = db.scalar(select(WeeklyDigest).where(WeeklyDigest.week_start == week_start(day)))
+    if row is None:
+        raise ApiError(404, "not_found", "No digest for that week.")
+    return _out(row)
+```
+
+`apps/api/src/feedback_insights/cli.py` (the digest command):
+
+```python
+# The most weeks one digest run writes: two years, enough to backfill the sample.
+MAX_DIGEST_WEEKS = 104
+
+
+def run_digest(week: date | None, weeks: int) -> None:
+    """Write the digest of one week (default: the last full week), or of
+    `weeks` weeks ending with it. A CronJob runs it every Monday; running it
+    again rewrites the same weeks with the latest data."""
+    settings = load_settings(Settings)
+    configure_logging(settings.log_level)
+    log = logging.getLogger("digest")
+    now = utc_now()
+    last = digest.week_start(week) if week is not None else digest.last_full_week(now.date())
+    engine = create_db_engine(settings)
+    written = []
+    try:
+        for back in range(weeks - 1, -1, -1):
+            result = digest.write(engine, last - back * digest.WEEK, now)
+            log.info(
+                "digest written",
+                extra={
+                    "weekStart": result.week_start.isoformat(),
+                    "items": result.items,
+                    "tagged": result.tagged,
+                },
+            )
+            written.append(
+                {
+                    "weekStart": result.week_start.isoformat(),
+                    "items": result.items,
+                    "tagged": result.tagged,
+                }
+            )
+    except Exception:
+        log.exception("digest failed")
+        raise SystemExit(1) from None
+    finally:
+        engine.dispose()
+    print(json.dumps({"weeks": written}))
+```
+
+`apps/api/src/feedback_insights/metrics.py` (the new metrics):
+
+```python
+# Changes people made to the AI's tags, by field (sentiment, urgency, topic): a
+# field corrected often is where the prompt needs work. The details are in the
+# tag_correction table.
+TAG_CORRECTIONS = Counter(
+    "tag_corrections_total",
+    "Tag changes made by people, by field.",
+    ["field"],
+)
+
+# Items an admin put back for tagging again: each costs a provider call share.
+REPROCESSED_ITEMS = Counter(
+    "reprocessed_items_total",
+    "Feedback items put back for tagging by a reprocessing.",
+)
+```
+
+`apps/api/src/feedback_insights/api_models.py` (moved here from routes/feedback.py):
+
+```python
+def naive_utc(value: datetime | None) -> datetime | None:
+    """A time from a request, in the database's form: one with a zone is
+    converted, one without is taken as UTC, as the database holds it."""
+    if value is None or value.tzinfo is None:
+        return value
+    return value.astimezone(UTC).replace(tzinfo=None)
 ```

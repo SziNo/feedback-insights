@@ -5,9 +5,9 @@ survey answers and chats. An AI model tags every item (sentiment, topics from a 
 summary). The tags are stored in plain database columns, so the team can filter, search and follow trends over time
 with SQL. It is not a chatbot.
 
-> **Status:** under construction. The backend skeleton (A1), the database schema and the sample data (A2), login and
-> the two roles (A3), and the CSV import, the filtered list with full-text search and the export (A4) are done; the AI
-> tagging comes next.
+> **Status:** under construction. The backend is done: login and the two roles, the CSV import, the filtered list with
+> full-text search and the export, AI tagging through a queue and a worker (Amazon Bedrock), human corrections,
+> reprocessing and the weekly digest (A1–A7). The frontend (A8) comes next.
 
 ## The data is generated
 
@@ -27,6 +27,11 @@ import → MySQL (status: new) → the worker's dispatcher → SQS (one message 
 The API never touches the queue: the worker's dispatcher sends a message for every new item (the `new` status is the
 outbox). The `bedrock` provider tags with a model on Amazon Bedrock (Amazon Nova Lite by default, EU inference profile); the
 frontend (A8) is still to come.
+
+A person can correct an item's tags, and the AI never overwrites a correction. After a prompt or model change an admin
+puts the old version's items back for tagging (a dry run with a cost estimate first). A weekly `digest` command writes
+what changed against the four weeks before. Its sentences come from templates, not from a model: the brief planned an
+AI-written digest, and that is deliberately postponed to the optional A10.
 
 | Part     | Choice                                                                                        |
 | -------- | --------------------------------------------------------------------------------------------- |
@@ -51,10 +56,10 @@ Kubernetes manifests, deploy) will live in a separate repository made from that 
 | A4    | import, list with filters, full-text search, export                       | done            |
 | A5    | the provider interface, the `fake` provider, masking, queue, worker, eval | done (A5a, A5b) |
 | A6    | the `bedrock` provider                                                    | done            |
-| A7    | human corrections, reprocessing, the weekly digest                        |                 |
+| A7    | human corrections, reprocessing, the weekly digest                        | done            |
 | A8    | the frontend                                                              |                 |
 | A9    | the full `docker compose`, Dependabot                                     |                 |
-| (A10) | optional: natural-language filter                                         |                 |
+| (A10) | optional: natural-language filter, an AI-written digest paragraph         |                 |
 
 ## Run it locally
 
@@ -65,6 +70,7 @@ curl localhost:8080/readyz
 docker compose run --rm migrate create-admin --username admin   # the first admin; asks for a password
 docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate import-csv /data/feedback.csv   # 4,000 sample items
 curl -s localhost:8081/metrics | grep worker_items_total   # the worker tags them, about a minute with the fake provider
+docker compose run --rm migrate digest --week 2026-11-29 --weeks 78   # weekly digests for the sample's 18 months
 ```
 
 How to run the API and the worker without Docker, the settings and the tests: [`apps/api/README.md`](apps/api/README.md).
