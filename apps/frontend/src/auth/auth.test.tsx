@@ -3,6 +3,7 @@ import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 import {
   apiError,
+  dashboard,
   loggedIn,
   loggedOut,
   page,
@@ -107,7 +108,7 @@ describe("a temporary password", () => {
           session({ mustChangePassword: false }, "csrf-2"),
         );
       }),
-      http.get("/api/feedback", () => HttpResponse.json(page([]))),
+      ...dashboard(),
     );
     const { user, router } = renderApp("/feedback");
 
@@ -134,7 +135,8 @@ describe("a temporary password", () => {
     await user.type(screen.getByLabelText("New password again"), "d");
     await user.click(screen.getByRole("button", { name: "Change password" }));
 
-    await screen.findByRole("heading", { name: "Feedback" });
+    // Then the start page, the dashboard.
+    await screen.findByRole("heading", { name: "Dashboard" });
     expect(sent).toEqual({
       currentPassword: "temporary-1",
       newPassword: "my-own-password",

@@ -13,16 +13,25 @@ dev proxy, the local gateway (A9) and CloudFront (later): one origin, the sessio
 | tests         | Vitest, Testing Library, jsdom; the network is mocked by MSW, so the real client runs   |
 | lint / format | ESLint (typescript-eslint strict, react-hooks, jsx-a11y-x), Prettier with Tailwind sort |
 
-## Pages (A8a)
+## Pages
 
-| Path            | What                                                                                      |
-| --------------- | ----------------------------------------------------------------------------------------- |
-| `/login`        | the login; after it, back to the page the user wanted                                     |
-| `/password`     | changing one's own password; required (and the only page) while it is a temporary one     |
-| `/feedback`     | the list: filters, free-text search, order, pages, the CSV export; all of it in the URL   |
-| `/feedback/:id` | one item: the text, the AI's tags with their source and confidence, the history, the form |
+| Path             | Who    | What                                                                                      |
+| ---------------- | ------ | ----------------------------------------------------------------------------------------- |
+| `/login`         | anyone | the login; after it, back to the page the user wanted                                     |
+| `/password`      | all    | changing one's own password; required (and the only page) while it is a temporary one     |
+| `/`              | all    | the dashboard: key numbers, sentiment over time, topics, urgent items, the latest digest  |
+| `/feedback`      | all    | the list: filters, free-text search, order, pages, the CSV export; all of it in the URL   |
+| `/feedback/:id`  | all    | one item: the text, the AI's tags with their source and confidence, the history, the form |
+| `/mismatch`      | all    | the list with one filter fixed: the stars and the AI's sentiment disagree                 |
+| `/digests`       | all    | the weekly digests                                                                        |
+| `/digests/:week` | all    | one week's text and numbers (any day of the week works in the address)                    |
+| `/imports`       | admins | a CSV file: checked first (dry run), then imported; the earlier imports with their errors |
+| `/reprocess`     | admins | put tagged items back in the queue: count and cost first, then a confirmation             |
+| `/users`         | admins | new users with a temporary password, roles, disabling, password resets                    |
 
-The dashboard, the mismatch view, the digests, the import, the reprocessing and the users come in A8b.
+The dashboard's numbers come from `GET /api/stats`, which takes the list's filters: every number links to the list
+showing exactly those items. The dashboard is loaded on its first visit, so the chart library (Recharts) is a separate
+chunk and the other pages load without it.
 
 ## Structure
 
@@ -30,15 +39,19 @@ The dashboard, the mismatch view, the digests, the import, the reprocessing and 
 src/
   api/        client.ts (fetch, CSRF, errors), types.ts, vocabulary.ts, schema.ts (generated)
   app/        the routes, the query client
-  auth/       the session (the ["me"] query), the login, the password page, the route guard
-  feedback/   the list, its filters (filters.ts: URL <-> filters <-> API query), the detail, the correction
+  auth/       the session (the ["me"] query), the login, the password page, the route guards
+  dashboard/  the dashboard, its two charts, their colours (chart.ts)
+  digests/    the digest list and one week
+  admin/      import, reprocessing, users
+  feedback/   the list (also the mismatch view), its filters (filters.ts: URL <-> filters <-> API query), the detail
   layout/     the header and navigation
-  ui/         Button, Field, Select, Checkbox, Fieldset, Badge, Card, Alert, PageHeader, Loading
-  test/       the MSW server, fixtures, renderApp(), the keyboard-only test
+  ui/         Button, Field, Select, Checkbox, Fieldset, Badge, RoleBadge, Card, Alert, ConfirmDialog, PageHeader, Loading
+  test/       the MSW server, fixtures, renderApp(), the request limit, the keyboard-only test
 ```
 
 Pages use the `ui/` parts instead of repeating class lists. They are native elements (`button`, `select`, `input`,
-`label`, `fieldset`, `details`) with a visible focus ring, so the whole app works with the keyboard.
+`label`, `fieldset`, `details`, `dialog`) with a visible focus ring, so the whole app works with the keyboard. Every
+chart has a table view with the same numbers, as links.
 
 ## Run it
 
@@ -54,7 +67,7 @@ npm run dev        # http://localhost:5173; /api is proxied to http://127.0.0.1:
 ```bash
 npm run lint       # ESLint and Prettier
 npm run typecheck  # tsc
-npm test           # Vitest
+npm test           # Vitest; a test that sends more than 100 requests fails (a request loop)
 npm run build      # tsc, then the production build in dist/
 ```
 

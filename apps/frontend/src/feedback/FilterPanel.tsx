@@ -85,13 +85,16 @@ const REVIEWED_OPTIONS = [
 export function FilterPanel({
   filters,
   onChange,
+  fixedMismatch = false,
 }: {
   filters: FeedbackFilters;
   onChange: Change;
+  /** The mismatch view: the filter is always on, so it is not offered. */
+  fixedMismatch?: boolean;
 }) {
   const products = useProducts();
   const topicLabel = useTopicLabels();
-  const count = activeFilterCount(filters);
+  const count = activeFilterCount(filters) - (fixedMismatch ? 1 : 0);
 
   return (
     <aside aria-label="Filters" className="space-y-1">
@@ -201,13 +204,15 @@ export function FilterPanel({
             onChange({ humanReviewed: v === "" ? null : v === "true" });
           }}
         />
-        <Checkbox
-          label="Stars and sentiment disagree"
-          checked={filters.mismatch}
-          onChange={(e) => {
-            onChange({ mismatch: e.target.checked });
-          }}
-        />
+        {!fixedMismatch && (
+          <Checkbox
+            label="Stars and sentiment disagree"
+            checked={filters.mismatch}
+            onChange={(e) => {
+              onChange({ mismatch: e.target.checked });
+            }}
+          />
+        )}
       </div>
     </aside>
   );

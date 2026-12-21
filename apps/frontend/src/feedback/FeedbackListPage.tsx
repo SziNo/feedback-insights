@@ -21,21 +21,38 @@ import { Pagination } from "./Pagination";
 import { useFeedbackList } from "./queries";
 import { SearchBox } from "./SearchBox";
 
-export function FeedbackListPage() {
+/**
+ * The list. The mismatch view is the same page with one filter fixed: the
+ * stars and the AI's sentiment disagree (4-5 stars with a negative text, or
+ * 1-2 stars with a positive one).
+ */
+export function FeedbackListPage({
+  view = "all",
+}: {
+  view?: "all" | "mismatch";
+}) {
   const [params, setParams] = useSearchParams();
   const location = useLocation();
-  const filters = parseFilters(params);
+  const mismatchView = view === "mismatch";
+  const filters = {
+    ...parseFilters(params),
+    ...(mismatchView ? { mismatch: true } : {}),
+  };
   const list = useFeedbackList(filters);
 
   // Any change but paging starts again at page 1: page 7 of the old filter
   // may not exist in the new one.
   const change = useCallback(
     (patch: Partial<FeedbackFilters>) => {
-      setParams((current) =>
-        filtersToParams({ ...parseFilters(current), page: 1, ...patch }),
-      );
+      setParams((current) => {
+        const next = { ...parseFilters(current), page: 1, ...patch };
+        // The view fixes it; the address need not say it again.
+        return filtersToParams(
+          mismatchView ? { ...next, mismatch: false } : next,
+        );
+      });
     },
-    [setParams],
+    [setParams, mismatchView],
   );
   const search = useCallback(
     (q: string) => {
@@ -55,17 +72,21 @@ export function FeedbackListPage() {
     (key) => key !== "relevance" || filters.q.trim(),
   ).map((key) => ({ value: key, label: SORT_LABELS[key] }));
   const hrefFor = (page: number) =>
-    `?${filtersToParams({ ...filters, page }).toString()}`;
+    `?${filtersToParams({ ...filters, mismatch: !mismatchView && filters.mismatch, page }).toString()}`;
   const exportHref = `/api/feedback/export.csv${apiQuery(filters, false)}`;
 
   return (
     <div>
       <PageHeader
-        title="Feedback"
+        title={mismatchView ? "Stars and text disagree" : "Feedback"}
         description={
-          list.data
-            ? `${formatCount(list.data.total)} item${list.data.total === 1 ? "" : "s"} match.`
-            : "Every imported item, with the AI's tags."
+          <>
+            {mismatchView &&
+              "4 or 5 stars with a negative text, or 1 or 2 stars with a positive one: the AI may be wrong, or the customer chose the stars carelessly. "}
+            {list.data
+              ? `${formatCount(list.data.total)} item${list.data.total === 1 ? "" : "s"} match.`
+              : !mismatchView && "Every imported item, with the AI's tags."}
+          </>
         }
         actions={
           // A plain link: a GET with the session cookie, so the browser
@@ -76,7 +97,11 @@ export function FeedbackListPage() {
         }
       />
       <div className="grid gap-6 lg:grid-cols-[16rem_1fr]">
-        <FilterPanel filters={filters} onChange={change} />
+        <FilterPanel
+          filters={filters}
+          onChange={change}
+          fixedMismatch={mismatchView}
+        />
         <div className="min-w-0">
           <div className="mb-4 flex flex-wrap items-end gap-3">
             <SearchBox value={filters.q} onSearch={search} />
@@ -113,6 +138,7 @@ export function FeedbackListPage() {
                     key={item.id}
                     item={item}
                     listSearch={location.search}
+                    showMismatch={mismatchView}
                   />
                 ))}
               </ol>

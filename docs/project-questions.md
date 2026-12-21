@@ -940,3 +940,113 @@ renders such a text and checks that no `<img>` element appears. The CSP header c
 second line of defence.
 
 </details>
+
+## Phase A8b: the dashboard, the mismatch view, the digests, import, reprocessing, users
+
+### 1. Why can the dashboard and the list never show different numbers for the same filter?
+
+<details>
+<summary>Answer</summary>
+
+`GET /api/stats` takes the list's own filter dependency (`Filter`) and builds its SQL on the list's own conditions
+(`build_conditions`). Every number is the list's count with one more condition: "Negative" is what the list shows with
+`sentiment=negative` added. The dashboard links each number to exactly that list (`listHref`). A backend test checks
+it for ten filters: the total, every tile, every topic and every sentiment summed over the days. With a topic filter
+the stats return only the chosen topics, because a bar for another topic would count items the list cannot show.
+
+</details>
+
+### 2. Vitest has a 5-second test timeout. Why did a request loop still hang the whole run, and what stops it now?
+
+<details>
+<summary>Answer</summary>
+
+MSW answers a request within the same turn of the event loop, so the loop runs on microtasks only and never gives a
+timer the chance to run. Vitest's timeouts are timers, so none of them fires (a one-second `setInterval` printed
+nothing in 25 seconds). The test setup now wraps `fetch` and rejects every request past 100 in one test: the loop ends
+with an error, and the test fails in about a second. The busiest real test sends 8. The CI job (5 minutes) and its
+test step (2 minutes) have time limits too, for any other kind of hang.
+
+</details>
+
+### 3. Why are the sentiment colours in the charts red and blue, when the badges use red and green?
+
+<details>
+<summary>Answer</summary>
+
+Sentiment is a polarity, so the charts use a diverging pair: two poles that read as opposites, and a gray midpoint
+for neutral. Red and green are the pair that red–green colour-blind readers (about 1 in 12 men) confuse. The badges
+can keep their colours because they always say "Negative" or "Positive" in words; a bar segment has no words. The
+dataviz validator passed the red–blue pair. The gray is below 3:1 contrast, so every chart has a legend and a table
+view.
+
+</details>
+
+### 4. A week bar at the start of the range covers Monday to Sunday, but the filter starts on a Wednesday. What does a click on it open, and why?
+
+<details>
+<summary>Answer</summary>
+
+The list from the Wednesday to the Sunday. The stats count only the items inside the filter, so the first week's bar
+holds only the filtered days. `bucketDays` cuts the bar's week to the filter's range, so the list shows the number
+the bar showed. A unit test covers the edge.
+
+</details>
+
+### 5. How do keyboard and screen-reader users read the charts?
+
+<details>
+<summary>Answer</summary>
+
+The SVG is `aria-hidden`; under each chart a `<details>` ("Show the numbers as a table") holds a real table with
+every number, each a link to its items, with a label such as "20 negative, 23 Nov 2026". The bars' click handler and
+the links use the same `listHref`, so the mouse and the keyboard reach the same lists.
+
+</details>
+
+### 6. The import sends the file twice. Why is that safe, and why not keep the dry run's result instead?
+
+<details>
+<summary>Answer</summary>
+
+The dry run writes nothing; the real import checks every row again and is the one that counts. Rows already imported
+are skipped as duplicates, so even a file sent twice for real adds nothing twice. Keeping the dry run's result would
+trust a check made earlier, maybe against other data (another import may have run in between). The file is sent as
+the body (`text/csv`), so the browser streams it from disk.
+
+</details>
+
+### 7. Why does the reprocessing page ask twice, and what does the server do on the second request?
+
+<details>
+<summary>Answer</summary>
+
+Reprocessing can cost money with a real model, so first comes a count and a cost estimate (`confirm: false`, nothing
+changes), then a `<dialog>` before `confirm: true`. On the real request the server selects the items again with the
+same conditions, refuses more than the limit (`422 too_many_items`) or a second run at the same time
+(`409 reprocess_busy`), and puts the items back to `new`. Items a person corrected are never taken.
+
+</details>
+
+### 8. What does `showModal()` give the confirmation dialog that a `<div>` would not?
+
+<details>
+<summary>Answer</summary>
+
+The browser traps the focus inside the dialog, makes the rest of the page inert (no clicks, no Tab out), closes it on
+Esc (with a `close` event the component listens to), and shows it on the top layer above everything. With a `<div>`
+all of that would be code to write and test. jsdom has no `showModal`, so the test setup adds a small one.
+
+</details>
+
+### 9. The README's commands say `docker compose run --rm api create-admin`. Why not `... api feedback-insights create-admin`?
+
+<details>
+<summary>Answer</summary>
+
+The image's `ENTRYPOINT` is `["feedback-insights"]` and its `CMD` is `["api"]`. Whatever follows the service name in
+`docker compose run` replaces the `CMD`, so it is passed to `feedback-insights` as arguments: `create-admin` becomes
+`feedback-insights create-admin`. Writing `feedback-insights create-admin` would run
+`feedback-insights feedback-insights create-admin`.
+
+</details>

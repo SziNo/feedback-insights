@@ -60,28 +60,37 @@ Kubernetes manifests, deploy) will live in a separate repository made from that 
 | A5    | the provider interface, the `fake` provider, masking, queue, worker, eval | done (A5a, A5b) |
 | A6    | the `bedrock` provider                                                    | done            |
 | A7    | human corrections, reprocessing, the weekly digest                        | done            |
-| A8    | the frontend                                                              | A8a done        |
+| A8    | the frontend                                                              | done (A8a, A8b) |
 | A9    | the full `docker compose`, Dependabot                                     |                 |
 | (A10) | optional: natural-language filter, an AI-written digest paragraph         |                 |
 
 ## Run it locally
 
+In this order, from the repository's root (tried step by step):
+
 ```bash
-cp .env.example .env        # then change the passwords
-docker compose up --build   # MySQL 9.7, ElasticMQ, the migration, the API (:8080) and the worker (:8081)
-curl localhost:8080/readyz
-docker compose run --rm migrate create-admin --username admin   # the first admin; asks for a password
-docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate import-csv /data/feedback.csv   # 4,000 sample items
-curl -s localhost:8081/metrics | grep worker_items_total   # the worker tags them, about a minute with the fake provider
-docker compose run --rm migrate digest --week 2026-11-29 --weeks 78   # weekly digests for the sample's 18 months
+cp .env.example .env        # 1. then change the passwords in .env
+docker compose up --build -d   # 2. MySQL 9.7, ElasticMQ, the migration, the API (:8080) and the worker (:8081)
+curl localhost:8080/readyz     #    {"status":"ok"} once the API is up
+docker compose run --rm api create-admin --username admin   # 3. the first admin; asks for a password
+docker compose run --rm -v "$PWD/apps/api/sample-data:/data:ro" api import-csv /data/feedback.csv   # 4. 4,000 sample items
+cd apps/frontend && npm ci && npm run dev   # 5. http://localhost:5173, log in with the admin
 ```
 
-The frontend, against that API (until the gateway arrives in A9, Vite's dev server stands in for it and proxies `/api`):
+- **Without `.env`,** compose stops before starting anything, with
+  `required variable ... is missing a value: no .env file? Run cp .env.example .env`. Copy the file (step 1) and run
+  `docker compose up` again.
+- **The commands:** the image's entrypoint is the `feedback-insights` command, so the subcommand (`create-admin`,
+  `import-csv`, `digest`) comes straight after the service name: `docker compose run --rm api create-admin`, not
+  `... api feedback-insights create-admin`.
+- **The sample data is not in the image,** so step 4 mounts its folder at `/data`, read-only.
+- Until the gateway arrives in A9, Vite's dev server (step 5) serves the frontend and proxies `/api` to the API.
+
+Optional, after step 4:
 
 ```bash
-cd apps/frontend
-npm ci
-npm run dev                  # http://localhost:5173, log in with the admin
+curl -s localhost:8081/metrics | grep worker_items_total   # the worker tags the items, about a minute with the fake provider
+docker compose run --rm api digest --week 2026-11-29 --weeks 78   # weekly digests for the sample's 18 months
 ```
 
 How to run the API and the worker without Docker, the settings and the tests: [`apps/api/README.md`](apps/api/README.md).

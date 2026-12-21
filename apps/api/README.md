@@ -44,6 +44,7 @@ The backend: one Python package and one container image. The command decides wha
 | `POST /api/reprocess`                | admin: put selected items back for tagging; a dry run unless `confirm: true`     |
 | `GET /api/digests`                   | the weekly digests, newest first (`?limit=`, default 12)                         |
 | `GET /api/digests/{date}`            | the digest of the week that contains the date                                    |
+| `GET /api/stats`                     | the dashboard's numbers for the list's filters (see below)                       |
 
 `/healthz`, `/readyz` and `/metrics` are at the root on purpose: CloudFront forwards only `/api/*`, so they stay inside
 the cluster.
@@ -205,6 +206,23 @@ docker compose run --rm -v ./apps/api/sample-data:/data:ro migrate import-csv /d
 - **Export:** UTF-8 with a BOM (Excel opens it right), `\r\n` line ends. A text cell that starts with `=`, `+`, `-`,
   `@`, a tab or a carriage return gets a `'` in front, so a spreadsheet does not run it as a formula. Every export is
   written to `export_log` (who, which filters, how many rows) and to the `audit` log.
+
+## Dashboard numbers
+
+`GET /api/stats` takes the list's filter parameters (the same dependency, the same SQL conditions) and one more,
+`bucket` (`auto`, `day` or `week`). Every number is what the list shows for the same filter with one condition added,
+so a dashboard tile or bar can open the list, and the list's total is the number that was clicked (a test compares
+them for ten filters).
+
+| Field               | Meaning                                                                                                              |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `kpis`              | `total`; `tagged` (`status=done`); `negative`; `highUrgency`; `mismatch`; `humanReviewed`                            |
+| `bucket`            | the one used: `auto` is `week` for a range over 90 days, else `day`                                                  |
+| `sentimentOverTime` | one point per UTC day or week (from Monday), empty ones as zeros: `positive`, `neutral`, `negative`, `untagged`      |
+| `topics`            | every topic with items, the most mentioned first, with its sentiment split; with a `topic` filter, only those topics |
+
+The range is the filter's `from`/`to`, or else the first and last matching item. Daily points over more than 366 days
+or weekly points over more than 520 weeks give `422 range_too_long`.
 
 ## Corrections
 
