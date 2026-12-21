@@ -1,5 +1,6 @@
-# Local development. It grows phase by phase: the gateway and the frontend come
-# in A9. The tried order is in the README ("Run it locally"):
+# Local development: the backend only. Vite's dev server serves the frontend and
+# proxies /api; on AWS, CloudFront and Envoy do (the platform repository). The
+# tried order is in the README ("Run it locally"):
 #
 #   cp .env.example .env    # then change the passwords; without it compose stops
 #                           # with "no .env file? Run cp .env.example .env"

@@ -167,12 +167,6 @@ Four additions after the plan was approved:
 
 ### Changed from the approved plan
 
-- **The default model became Amazon Nova Lite** (Szino's decision during the phase): Anthropic models on Bedrock need a
-  use case form, and the account is a student account that is not Szino's. Szino's first paid try with Haiku 4.5 ended
-  with `ResourceNotFoundException`, not retried, nothing billed. Claude checked Nova's tool support (forced `tool`
-  choice, the JSON Schema subset) and the EU profile on AWS's pages, cut the tool schema down to portable keywords,
-  and made the estimate's hidden-prompt count depend on the model; Haiku 4.5 stays documented as the alternative.
-
 - **The CSRF token is stored plainly, not hashed.** The plan said hashed, but then `GET /api/auth/me` could not return
   it. Claude Code decided this without asking and wrote the reason in the notes; Szino should check it in the review.
 - **No "last active admin" check.** Writing the tests showed it could never fire through the API. A row lock against
@@ -221,12 +215,6 @@ Four additions after the plan was approved:
 
 ### Changed from the approved plan
 
-- **The default model became Amazon Nova Lite** (Szino's decision during the phase): Anthropic models on Bedrock need a
-  use case form, and the account is a student account that is not Szino's. Szino's first paid try with Haiku 4.5 ended
-  with `ResourceNotFoundException`, not retried, nothing billed. Claude checked Nova's tool support (forced `tool`
-  choice, the JSON Schema subset) and the EU profile on AWS's pages, cut the tool schema down to portable keywords,
-  and made the estimate's hidden-prompt count depend on the model; Haiku 4.5 stays documented as the alternative.
-
 - **The export is batched by `LIMIT/OFFSET` in one transaction**, not streamed with `yield_per`. The plan's version lost
   every row after the first 500 (see below).
 - **`broken.csv` gives 4 new, 1 duplicate and 12 invalid rows**, not "13 invalid, 3 new" as the plan's verification
@@ -272,12 +260,6 @@ bad_sort` for relevance without a search.
 
 ### Changed from the approved plan
 
-- **The default model became Amazon Nova Lite** (Szino's decision during the phase): Anthropic models on Bedrock need a
-  use case form, and the account is a student account that is not Szino's. Szino's first paid try with Haiku 4.5 ended
-  with `ResourceNotFoundException`, not retried, nothing billed. Claude checked Nova's tool support (forced `tool`
-  choice, the JSON Schema subset) and the EU profile on AWS's pages, cut the tool schema down to portable keywords,
-  and made the estimate's hidden-prompt count depend on the model; Haiku 4.5 stays documented as the alternative.
-
 - **The schema is not strict as a whole.** Strict mode would refuse `"negative"` for an enum from a Python dict, which
   is Bedrock's answer format. Only numbers, the summary and the id are strict.
 - **Zero topics are allowed** (the plan did not say); forcing a topic would make wrong tags.
@@ -311,12 +293,6 @@ bad_sort` for relevance without a search.
   the queue's behaviour must run against a real ElasticMQ. It went into `tests/`, records only, and imitates nothing.
 
 ### Changed from the approved plan
-
-- **The default model became Amazon Nova Lite** (Szino's decision during the phase): Anthropic models on Bedrock need a
-  use case form, and the account is a student account that is not Szino's. Szino's first paid try with Haiku 4.5 ended
-  with `ResourceNotFoundException`, not retried, nothing billed. Claude checked Nova's tool support (forced `tool`
-  choice, the JSON Schema subset) and the EU profile on AWS's pages, cut the tool schema down to portable keywords,
-  and made the estimate's hidden-prompt count depend on the model; Haiku 4.5 stays documented as the alternative.
 
 - **No new index.** The plan replaced the index on `status` with `(status, status_changed_at)`; the two-dispatcher test
   failed, because MySQL then sorted and locked every `new` row. The index on `status` (really `(status, id)`) serves
@@ -589,3 +565,131 @@ bad_sort` for relevance without a search.
   project (`fi-walk`) was removed with its volume; Szino's own stack and `.env` were not touched.
 - **No browser click-through:** no browser tool was available in this session; the pages were checked in jsdom and the
   API path with curl. A look in a real browser is left to Szino, as in A8a.
+
+## Phase A9: the wrap-up
+
+### Done on its own
+
+- Planned the phase from Szino's list: the README's final state, the reading guide, the "Before the platform" list,
+  the experiment's summary, and the visible AI.
+- Collected the platform items from the notes of A0–A8b and checked each against the phase that decided it before
+  writing it down (the worker's probes, the permissions, the redrive check, the 10 MiB chain).
+- Found that the dashboard's line needed no API change (`GET /api/tag-versions` already had the numbers), but that only
+  an admin test had ever called that endpoint; added a test that an analyst may read it.
+- Checked the build's `index.html` and bundles before writing that a strict `'self'` CSP should fit.
+- Checked the new code with four deliberate mutations; each broke at least one test.
+- Found, while reading the whole log for the summary, that A6's "the default model became Amazon Nova Lite" paragraph
+  had been inserted under "Changed from the approved plan" in five phases (A3, A4, A5a, A5b, A6), not only in A6.
+  `git log -S` shows it came in with the A6 commit, under every heading of that name, most likely through a scripted
+  edit. Removed from the four phases it does not belong to.
+
+### Corrected or added by Szino
+
+- **Before the plan:** the gateway, the CSP and Dependabot go to the platform repository; A9 becomes a small wrap-up
+  with the visible AI.
+- **Approving the plan:** four more items for "Before the platform": RDS MySQL 9.7 on `db.t4g.micro` in `eu-west-1`,
+  the one-off Kubernetes Jobs (with the sample data that is not in the image), `COOKIE_SECURE=true`, and the probes'
+  meaning (the worker's 503 after repeated refusals included).
+
+### Changed from the approved plan
+
+- **The "Tagged by" line stands above the filters,** not above the key numbers: the filters do not apply to it.
+- **One backend test** (analysts may read `/api/tag-versions`), not in the plan.
+- **The phase summaries are a list, not a table:** the table's rows were over 230 characters wide in the raw file.
+- **`CLAUDE.md` is not changed.** The plan proposed updating its phase line for A9 only with Szino's OK, which was not
+  given explicitly; it is left for Szino. Its "Decided versions" also still name Claude Haiku 4.5 as the default model,
+  while the notes (newer, so they win) say Nova Lite since A6.
+
+### Unsure or wrong
+
+- **A detail test failed on the first run:** it looked for the "AI" badge after opening the correction form, which
+  replaces the tag view. The check now runs before the form opens.
+- **A first draft of the badge's comment claimed that an import can re-queue a corrected item.** That was not checked,
+  so the comment now says only what the code guarantees.
+- **The first answer to the `maxReceiveCount` check question gave the wrong reason** (that the worker marks the last
+  delivery as failed). The real reason is the re-send threshold, which assumes the number of deliveries; corrected
+  before the commit, after reading the notes again.
+- **No browser click-through and no look at Szino's running stack:** no browser tool in this session, and the stack
+  needs a login. The pages were checked in jsdom, the endpoint by the backend tests.
+- The image check used its own tag (`feedback-insights-api:a9check`), so Szino's `:local` image was not touched.
+
+---
+
+## The experiment, summed up
+
+Feedback Insights was built phase by phase by Claude Code, with Szino approving every plan,
+reviewing and merging every pull request, running every paid command, and doing the browser runs. This summary is
+drawn from the sections above; it adds no new facts.
+
+### What went well without help
+
+- **Reading the brief critically before code** (A0): the digest used before it was built, CI arriving last, no way to
+  create the first admin; out-of-date versions; two proposed company names that belonged to real companies.
+- **Testing the tests.** From A3 on, almost every phase ran deliberate mutations, and they found tests that proved
+  nothing: a parallel counter test that passed with a broken counter (A3), a trend test that passed for the wrong
+  reason (A2), an insert-blocking test that did not need the isolation level it claimed to prove (A5b).
+- **Asking the real system before designing:** MySQL's FULLTEXT behaviour with stopwords and operators (A4), `EXPLAIN`
+  on the dispatcher's queries (A5b), the jsdom and Vitest probes (A8b). The two-worker compose run found a deadlock and
+  a wasted delivery that every unit test had missed (A5b).
+- **Reading generated code:** the autogenerated migrations had unsafe `CHECK` names and a downgrade MySQL would refuse
+  (A2, A3).
+- **Consistency by construction:** the stats reuse the list's own filter, and a test checks every number against the
+  list's total (A8b); writing that test exposed a topic-filter case where a bar would count items the list cannot show.
+- **The cost estimate** was calibrated on the first paid run and then landed within 0.3 % of the measured tokens (A6).
+
+### Where Szino had to correct or add
+
+The pattern is clear: the inside of the code was mostly right; the outside often came from Szino.
+
+- **The real account and the real world:** Haiku 5.5 was not available on the account (A0); Haiku 4.5 needed a use
+  case form, so Nova Lite became the default (A6); `eu-west-1`, not `eu-central-1` (A6); a generator end date in the
+  future and a sample window of 6 months instead of 18 (A0, A2).
+- **Security and operations:** CSRF, `COOKIE_SECURE`, CSV injection, real masking, the eval and the mismatch list (A0);
+  an atomic failure counter and the real client IP behind the proxies (A3); the lock on one connection and the 10 MiB
+  upload through the whole AWS chain (A4); worker-only SQS permissions, short SQS timeouts, a drain that never spoils
+  a reviewed item (A5a); the memory queue for tests only (A5b); error kinds in the eval and the readiness signal after
+  repeated refusals (A6); a recount and a lock on reprocessing (A7); the platform items added in A9.
+- **What a person sees:** the `.env` message, the README's commands as actually run, the role badge that read as a
+  second name (A8b, from Szino's browser run); Tailwind instead of plain CSS, native elements and keyboard use (A8a).
+- **The process:** a rule against piping a check's output without `pipefail`, and a commit only after an explicit
+  "all green" (after A6); no test push to `main` to try the ruleset (A1).
+
+### Mistakes found without help
+
+- The export silently stopped after 500 rows (A4), found only by a test with 1,203 rows.
+- The correction ran in REPEATABLE READ without noticing (A7); found through a SQLAlchemy warning, after which every
+  warning fails the tests.
+- A token count written from memory (313 instead of 588) in the estimate (A6).
+- The ground truth's topic separator (A5a), "1 items" in the digest (A7), a YAML value broken by a colon (A8b), the
+  Prettier plugin that broke the repository-wide check (A8a), the jsdom `Blob` (A8b), the duplicated log paragraph
+  (A9).
+
+### What went wrong
+
+- **A piped check hid a failure three times** (A1 once, A6 twice): a commit was made on a failing state. Nothing broken
+  reached `main` (CI and the ruleset stopped it, or the commit was amended before pushing), but it took Szino's rule to
+  stop it; the log records no repeat after the rule.
+- **Mutations that did not apply** gave green runs that meant nothing (A3, A8a), noticed only because the output looked
+  wrong.
+- **Szino's local image tag was deleted once and rebuilt several times** by checks (A3–A8b), because compose names
+  that tag; most check stacks used their own project names. A9's image check used its own tag.
+- **Facts from memory or from unofficial pages:** the token count (A6) and the prices (AWS's pages could not be read);
+  the real cost was checked by Szino in Cost Explorer.
+- **A flaky test was first misdiagnosed** and reported as "not understood" (A6); fixed properly at Szino's request.
+- **Scripted edits that hit more than intended:** a `sed` that could not match (A1), the paragraph pasted into five
+  phases (A6, found in A9).
+- **No real browser:** the frontend phases were checked in jsdom and with curl; only Szino's browser runs saw the pages.
+
+### The lessons
+
+- **A check counts only after it has been seen to fail and its exit code has been read.** Mutations and `pipefail`
+  caught more than any amount of re-reading.
+- **Test against the real thing.** Real MySQL and a real ElasticMQ found the bugs that mattered (row loss, deadlocks,
+  isolation levels, a flaky receive); stubs found the shape of requests, not behaviour.
+- **The human's part was the outside of the system:** the account, the network chain, the cost, the operator, and the
+  screen. Most inside mistakes were caught by Claude Code's own checks; most outside ones were raised by Szino. That
+  is why "Before the platform" exists as a written list.
+- **Written rules work when they are concrete.** "Use `pipefail`" ended a repeated mistake; "be careful" would not
+  have.
+- **Honest logs are useful logs.** The A9 summary could be written only because each phase recorded what went wrong,
+  including the embarrassing parts.

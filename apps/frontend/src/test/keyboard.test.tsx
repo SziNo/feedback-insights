@@ -72,7 +72,7 @@ it("works from the login to a saved correction with the keyboard alone", async (
       topics: ["delivery", "price"],
     });
   });
-  expect(await screen.findByText("Human reviewed")).toBeInTheDocument();
+  expect(await screen.findByText("Human")).toBeInTheDocument();
 });
 
 it("offers a skip link as the first Tab stop", async () => {

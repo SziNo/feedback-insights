@@ -3,7 +3,14 @@ import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 import type { Digest } from "../api/types";
 import { EMPTY_FILTERS } from "../feedback/filters";
-import { apiError, item, loggedIn, page, stats } from "../test/fixtures";
+import {
+  apiError,
+  FAKE_TAG_VERSIONS,
+  item,
+  loggedIn,
+  page,
+  stats,
+} from "../test/fixtures";
 import { renderApp, required } from "../test/render";
 import { server } from "../test/server";
 import { addDays } from "./chart";
@@ -35,6 +42,7 @@ function dashboardRequests(numbers = stats()) {
       return HttpResponse.json(page([item()], 9));
     }),
     http.get("/api/digests", () => HttpResponse.json([DIGEST])),
+    http.get("/api/tag-versions", () => HttpResponse.json(FAKE_TAG_VERSIONS)),
   );
   return sent;
 }
@@ -202,11 +210,60 @@ describe("the dashboard", () => {
       ),
       http.get("/api/feedback", () => HttpResponse.json(page([]))),
       http.get("/api/digests", () => HttpResponse.json([])),
+      http.get("/api/tag-versions", () => HttpResponse.json([])),
     );
     renderApp("/?from=1990-01-01");
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Weekly points cover at most 520 weeks.",
     );
+  });
+});
+
+describe("the line on who tagged the items", () => {
+  it("says locally that the fake provider is a demo, not AI", async () => {
+    dashboardRequests();
+    renderApp("/?channel=chat");
+    const line = await screen.findByText(/Tagged by/);
+    expect(line).toHaveTextContent(
+      "Tagged by the fake provider (prompt fake-1): demo, no AI. 4,000 items.",
+    );
+  });
+
+  it("names Bedrock, the model and the prompt, version by version", async () => {
+    dashboardRequests();
+    server.use(
+      http.get("/api/tag-versions", () =>
+        HttpResponse.json([
+          {
+            modelId: "eu.amazon.nova-lite-v1:0",
+            promptVersion: "bedrock-3",
+            items: 3990,
+            reprocessable: 3980,
+          },
+          {
+            modelId: "fake",
+            promptVersion: "fake-1",
+            items: 1,
+            reprocessable: 1,
+          },
+        ]),
+      ),
+    );
+    renderApp("/");
+    const line = await screen.findByText(/Tagged by/);
+    expect(line).toHaveTextContent(
+      "Tagged by Amazon Bedrock, eu.amazon.nova-lite-v1:0, prompt bedrock-3. 3,990 items." +
+        " Also by the fake provider (prompt fake-1): demo, no AI. 1 item.",
+    );
+  });
+
+  it("says so before anything is tagged", async () => {
+    dashboardRequests();
+    server.use(http.get("/api/tag-versions", () => HttpResponse.json([])));
+    renderApp("/");
+    expect(
+      await screen.findByText("No item has been tagged yet."),
+    ).toBeInTheDocument();
   });
 });
 

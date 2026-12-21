@@ -12,10 +12,10 @@ import { Loading } from "../ui/Loading";
 import { PageHeader } from "../ui/PageHeader";
 import { useCorrections, useFeedbackItem, useTopicLabels } from "./queries";
 import {
-  ReviewedBadge,
   SentimentBadge,
   Stars,
   StatusBadge,
+  TagSourceBadge,
   UrgencyBadge,
 } from "./TagBadges";
 import { TagEditor } from "./TagEditor";
@@ -46,7 +46,10 @@ function Tags({ item }: { item: FeedbackDetail }) {
           </span>
         )}
         <UrgencyBadge value={item.urgency} />
-        {item.humanReviewed && <ReviewedBadge />}
+        <TagSourceBadge
+          status={item.status}
+          humanReviewed={item.humanReviewed}
+        />
       </div>
       {item.topics.length > 0 ? (
         <ul className="space-y-1 text-sm" aria-label="Topics">

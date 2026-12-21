@@ -83,7 +83,9 @@ describe("the detail page", () => {
   it("saves a correction as the whole tag set", async () => {
     const puts = itemApi();
     const { user } = renderApp("/feedback/42");
-    await user.click(await screen.findByRole("button", { name: "Correct" }));
+    // Before the correction the tags are the model's.
+    expect(await screen.findByText("AI")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Correct" }));
 
     const form = screen.getByRole("form", { name: "Correct the tags" });
     await user.click(within(form).getByRole("radio", { name: "Positive" }));
@@ -93,7 +95,8 @@ describe("the detail page", () => {
       within(form).getByRole("button", { name: "Save the tags" }),
     );
 
-    expect(await screen.findByText("Human reviewed")).toBeInTheDocument();
+    expect(await screen.findByText("Human")).toBeInTheDocument();
+    expect(screen.queryByText("AI")).not.toBeInTheDocument();
     expect(puts).toEqual([
       { sentiment: "positive", urgency: "low", topics: ["delivery", "price"] },
     ]);

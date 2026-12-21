@@ -5,10 +5,10 @@ import { Badge } from "../ui/Badge";
 import { formatDateTime } from "../ui/format";
 import { useTopicLabels } from "./queries";
 import {
-  ReviewedBadge,
   SentimentBadge,
   Stars,
   StatusBadge,
+  TagSourceBadge,
   UrgencyBadge,
 } from "./TagBadges";
 
@@ -66,7 +66,10 @@ export function FeedbackRow({
         {item.topics.map((code) => (
           <Badge key={code}>{topicLabel(code)}</Badge>
         ))}
-        {item.humanReviewed && <ReviewedBadge />}
+        <TagSourceBadge
+          status={item.status}
+          humanReviewed={item.humanReviewed}
+        />
       </div>
     </li>
   );

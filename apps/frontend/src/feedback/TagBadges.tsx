@@ -46,14 +46,33 @@ export function StatusBadge({ value }: { value: Status }) {
   return <Badge tone={STATUS_TONES[value]}>{STATUS_LABELS[value]}</Badge>;
 }
 
-export function ReviewedBadge() {
+/**
+ * Who set an item's tags: "Human" once a person corrected them, "AI" while
+ * they are the model's own, nothing before the item is tagged. It sits next to
+ * the tags, so nobody mistakes a model's guess for a person's judgement.
+ */
+export function TagSourceBadge({
+  status,
+  humanReviewed,
+}: {
+  status: Status;
+  humanReviewed: boolean;
+}) {
+  // A correction is checked first: the AI never overwrites it, so a person's
+  // tags stay the item's tags whatever its status says.
+  if (humanReviewed) {
+    return (
+      <Badge
+        tone="accent"
+        title="A person set these tags; the AI never overwrites them."
+      >
+        Human
+      </Badge>
+    );
+  }
+  if (status !== "done") return null;
   return (
-    <Badge
-      tone="accent"
-      title="A person set these tags; the AI never overwrites them."
-    >
-      Human reviewed
-    </Badge>
+    <Badge title="Set by the AI model; a person can correct them.">AI</Badge>
   );
 }
 

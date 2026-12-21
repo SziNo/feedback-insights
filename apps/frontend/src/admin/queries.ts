@@ -12,7 +12,6 @@ import type {
   ImportReport,
   ReprocessIn,
   ReprocessOut,
-  TagVersion,
   User,
   UserCreateIn,
   UserUpdateIn,
@@ -66,13 +65,6 @@ export function useImportFile() {
       void queryClient.invalidateQueries({ queryKey: ["imports"] });
       invalidateItems(queryClient);
     },
-  });
-}
-
-export function useTagVersions() {
-  return useQuery({
-    queryKey: ["tag-versions"],
-    queryFn: ({ signal }) => api<TagVersion[]>("/tag-versions", { signal }),
   });
 }
 
