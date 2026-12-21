@@ -498,6 +498,15 @@ uv sync
 uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest
 ```
 
+**The OpenAPI document.** `openapi.json` in this folder is a snapshot of the API's OpenAPI document; the frontend
+generates its TypeScript types from it. A test fails when it no longer matches the code. After a change to a route or a
+model, write it again, then regenerate the frontend's types:
+
+```bash
+uv run python -m feedback_insights.openapi_doc   # rewrites apps/api/openapi.json
+cd ../frontend && npm run gen:api                 # rewrites src/api/schema.ts
+```
+
 Without `TEST_DATABASE_URL` or `TEST_SQS_ENDPOINT` those tests are skipped locally; in CI they fail instead, so they
 can never be skipped silently.
 

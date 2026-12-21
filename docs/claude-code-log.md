@@ -478,3 +478,62 @@ bad_sort` for relevance without a search.
   Bedrock's tags they would differ a little. Said so in the notes.
 - The compose run used `.env.example` under a separate project name (`fi-a7e2e`), taken down with its volume
   afterwards.
+
+## Phase A8a: the frontend's frame, the login, the list, the detail
+
+### Done on its own
+
+- Read the A7 notes and the API, found that the dashboard has no endpoint for its numbers, and asked two questions
+  before the plan: where the dashboard's numbers should come from, and how to style the app.
+- Decided without asking: React Router 8 in library mode; no global store; the filters in the URL with UTC days; the
+  generated API types with a backend snapshot test and a drift check in CI; the CSRF token in memory with one retry;
+  MSW for the tests.
+- Found that the newest versions do not fit together and chose for them: TypeScript 5.9 instead of 7.1
+  (typescript-eslint and openapi-typescript do not support 7), ESLint 10 with the eslint-community's
+  `eslint-plugin-jsx-a11y-x` fork (the original plugin stops at ESLint 9, which npm marks deprecated), no
+  `eslint-plugin-react` (its one wanted rule is now `no-restricted-syntax`).
+- Checked the frontend with seven deliberate mutations; six failed a test, one hung (below).
+- Ran the API path on compose through Vite's proxy with curl: login, cookie attributes, filters, search, export, the
+  CSRF refusal, a correction, an analyst's forced password change, the old token refused after it.
+
+### Corrected or added by Szino
+
+- **Before the plan:** two pull requests (A8a and A8b, split as asked); the dashboard's numbers from a new
+  `GET /api/stats` endpoint (A8b); **Tailwind CSS v4** with the Vite plugin instead of the plain CSS Claude Code
+  recommended (the previous project used plain CSS: variety for the portfolio, and faster).
+- **During the plan:** native HTML elements wherever possible (`button`, `select`, `dialog`, `label`), a visible focus,
+  keyboard use; repeated class lists in small components.
+- **Approving the plan:** generated files (`schema.ts`, `openapi.json`, lock files) are only named in the notes, never
+  copied into "The code, with its comments"; and in A8b a test that `/api/stats` counts the same items as the list's
+  `total` for the same filter.
+
+### Changed from the approved plan
+
+- **The versions:** the plan said "the newest stable ones"; three of them could not be used (above). React Router and
+  MSW turned out one major version newer than the plan named (8 and 3); their APIs were read from the installed
+  packages before use. MSW 3 renamed `onUnhandledRequest` to `onUnhandledFrame`, which the type check found.
+- **`ConfirmDialog` moved to A8b:** nothing in A8a needs a confirmation.
+
+### Unsure or wrong
+
+- **A mutation hung the test runner:** turning the CSRF retry into a `while` loop made Vitest run forever (the loop kept
+  the worker busy after the test's timeout). The background task had to be stopped, and the mutated file was then
+  restored from its backup; the remaining mutations ran with a 40-second `timeout`. The mutation counts as caught, but
+  by a hang, not by a clean failure.
+- **One mutation did not apply at first:** Prettier had split the guard's condition over lines, so the search text did
+  not match. It was re-run against the formatted code and then failed a test.
+- **Three lint findings needed real changes:** React 19's types mark `FormEvent` deprecated (now `SubmitEvent`);
+  TanStack Query marks `fetchQuery` deprecated (now `query`); the React Hooks plugin refused a `setState` in an effect
+  in the search box, which now adjusts its state while rendering.
+- **The repository-wide Prettier check broke:** it reads the frontend's Prettier config for the frontend's README and
+  could not load the Tailwind plugin there (the `lint` job has no `node_modules`). Found by running the CI command
+  locally before the commit; the plugin now applies to code files only, and a deliberately unsorted class list showed
+  it still works there.
+- **Two test bugs on the first run:** "Sentiment" appears twice (the `<summary>` and the hidden `<legend>`), and one
+  assertion read the request before it was sent.
+- **The first filtered request on compose returned 0 items;** the worker was still tagging the sample (1,500 of 4,000
+  done). Not a bug, but it looked like one for a moment.
+- **No browser click-through:** no browser tool was available in this session. The pages were checked by the tests in
+  jsdom and the API path with curl; a look in a real browser is left to Szino.
+- The compose run used a separate project name (`fi-a8a`) and throwaway passwords in a scratch file (no `.env` in the
+  repository folder), taken down with its volume afterwards.

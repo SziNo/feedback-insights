@@ -1,0 +1,143 @@
+import { http, HttpResponse } from "msw";
+import type {
+  FeedbackDetail,
+  FeedbackItem,
+  FeedbackPage,
+  SessionOut,
+  Topic,
+  User,
+} from "../api/types";
+
+export function user(overrides: Partial<User> = {}): User {
+  return {
+    id: 1,
+    username: "my-user",
+    role: "analyst",
+    isActive: true,
+    mustChangePassword: false,
+    lastLoginAt: null,
+    lockedUntil: null,
+    createdAt: "2026-01-01T00:00:00Z",
+    ...overrides,
+  };
+}
+
+export function session(
+  overrides: Partial<User> = {},
+  csrfToken = "csrf-1",
+): SessionOut {
+  return { user: user(overrides), csrfToken };
+}
+
+export const TOPICS: Topic[] = [
+  { code: "delivery", label: "Delivery" },
+  { code: "price", label: "Price" },
+  { code: "quality", label: "Product quality" },
+  { code: "battery", label: "Battery" },
+  { code: "customer_service", label: "Customer service" },
+  { code: "returns", label: "Returns and refunds" },
+  { code: "usability", label: "Ease of use" },
+  { code: "payment", label: "Payment" },
+  { code: "warranty", label: "Warranty and repair" },
+  { code: "app_website", label: "App and website" },
+];
+
+export function item(overrides: Partial<FeedbackItem> = {}): FeedbackItem {
+  return {
+    id: 42,
+    externalId: "ext-42",
+    channel: "email",
+    product: "Ohmora Phone X",
+    receivedAt: "2026-11-20T10:00:00Z",
+    rating: null,
+    status: "done",
+    sentiment: "negative",
+    sentimentScore: -0.8,
+    urgency: "high",
+    summary: "The parcel came a week late.",
+    humanReviewed: false,
+    topics: ["delivery"],
+    excerpt: "My parcel arrived a week late and nobody answered my e-mails.",
+    ...overrides,
+  };
+}
+
+export function page(
+  items: FeedbackItem[],
+  total = items.length,
+  pageNo = 1,
+): FeedbackPage {
+  return { items, total, page: pageNo, pageSize: 25 };
+}
+
+export function detail(
+  overrides: Partial<FeedbackDetail> = {},
+): FeedbackDetail {
+  return {
+    id: 42,
+    externalId: "ext-42",
+    channel: "email",
+    product: "Ohmora Phone X",
+    language: "en",
+    text: "My parcel arrived a week late and nobody answered my e-mails.",
+    receivedAt: "2026-11-20T10:00:00Z",
+    rating: null,
+    status: "done",
+    sentiment: "negative",
+    sentimentScore: -0.8,
+    urgency: "high",
+    summary: "The parcel came a week late.",
+    topics: [
+      { code: "delivery", label: "Delivery", source: "ai", confidence: 0.93 },
+    ],
+    humanReviewed: false,
+    processedAt: "2026-11-20T10:01:00Z",
+    modelId: "fake",
+    promptVersion: "fake-1",
+    importJobId: 3,
+    createdAt: "2026-11-20T10:00:30Z",
+    ...overrides,
+  };
+}
+
+/** A logged-in analyst with an empty list: the base most tests start from. */
+export function loggedIn(s: SessionOut = session()) {
+  return [
+    http.get("/api/auth/me", () => HttpResponse.json(s)),
+    http.get("/api/topics", () => HttpResponse.json(TOPICS)),
+    http.get("/api/products", () =>
+      HttpResponse.json(["Ohmora Phone X", "Ohmora Laptop 14"]),
+    ),
+  ];
+}
+
+export function loggedOut() {
+  return [
+    http.get("/api/auth/me", () =>
+      HttpResponse.json(
+        {
+          error: {
+            code: "not_authenticated",
+            message: "Please log in.",
+            requestId: "r",
+          },
+        },
+        { status: 401 },
+      ),
+    ),
+    http.get("/api/topics", () => HttpResponse.json(TOPICS)),
+    http.get("/api/products", () => HttpResponse.json([])),
+  ];
+}
+
+export function apiError(
+  status: number,
+  code: string,
+  message: string,
+  headers = {},
+) {
+  return HttpResponse.json(
+    { error: { code, message, requestId: "req-t" } },
+    { status, headers },
+  );
+}

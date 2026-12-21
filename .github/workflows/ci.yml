@@ -1,4 +1,4 @@
-# The checks every pull request must pass. The job names (backend, image, lint)
+# The checks every pull request must pass. The job names (backend, frontend, image, lint)
 # are the required status checks of the main branch ruleset: renaming a job means
 # updating .github/rulesets/main.json too.
 name: ci
@@ -72,6 +72,43 @@ jobs:
         run: uv run mypy
       - name: Tests (against MySQL 9.7 and ElasticMQ)
         run: uv run pytest
+
+  frontend:
+    name: frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: apps/frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          # No cache, as in the backend job: a cache written by one pull
+          # request could be read by another. Off explicitly, so a later
+          # packageManager field in package.json cannot turn it on.
+          package-manager-cache: false
+      - name: Install (exactly the locked versions)
+        run: npm ci
+      - name: Lint (ESLint and Prettier)
+        run: npm run lint
+      - name: Type check
+        run: npm run typecheck
+      - name: Tests
+        run: npm test
+      - name: Build
+        run: npm run build
+      # The types are generated from apps/api/openapi.json, which a backend test
+      # keeps equal to the code. Generating them again must change nothing.
+      - name: API types match the OpenAPI document
+        run: |
+          npm run gen:api
+          git diff --exit-code -- src/api/schema.ts
 
   image:
     name: image
