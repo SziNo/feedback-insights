@@ -10,6 +10,7 @@ import type {
   FeedbackDetail,
   FeedbackPage,
   TagsIn,
+  TagVersion,
   Topic,
   TopicCode,
 } from "../api/types";
@@ -86,5 +87,16 @@ export function useProducts() {
     queryKey: ["products"],
     queryFn: () => api<string[]>("/products"),
     staleTime: 5 * 60_000,
+  });
+}
+
+/**
+ * Which model and prompt versions tagged the items. Here, not with the admin
+ * queries, because the dashboard shows it to analysts too.
+ */
+export function useTagVersions() {
+  return useQuery({
+    queryKey: ["tag-versions"],
+    queryFn: ({ signal }) => api<TagVersion[]>("/tag-versions", { signal }),
   });
 }

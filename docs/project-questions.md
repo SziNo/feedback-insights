@@ -936,8 +936,8 @@ link because it is the same origin, and `SameSite=Lax` sends it on a top-level G
 
 React escapes every string it renders, so `<img onerror=...>` in a text shows up as those characters. The only way
 around that in React is the `dangerouslySetInnerHTML` prop, and an ESLint rule forbids it in the whole frontend. A test
-renders such a text and checks that no `<img>` element appears. The CSP header comes with the gateway in A9, as a
-second line of defence.
+renders such a text and checks that no `<img>` element appears. A CSP header is the second line of defence; it was
+planned for the A9 gateway and moved to the platform as a CloudFront response headers policy (A9 in the notes).
 
 </details>
 
@@ -1048,5 +1048,80 @@ The image's `ENTRYPOINT` is `["feedback-insights"]` and its `CMD` is `["api"]`. 
 `docker compose run` replaces the `CMD`, so it is passed to `feedback-insights` as arguments: `create-admin` becomes
 `feedback-insights create-admin`. Writing `feedback-insights create-admin` would run
 `feedback-insights feedback-insights create-admin`.
+
+</details>
+
+## Phase A9: the wrap-up
+
+### 1. A9 was planned as a local nginx gateway with Dependabot. Why does this repository not have either?
+
+<details>
+<summary>Answer</summary>
+
+The app runs on AWS behind CloudFront and Envoy, which the platform repository sets up. A local nginx would imitate a
+setup that never runs there, with its own limits and headers, so a test against it would prove little about the real
+chain. Locally, Vite's dev server already gives the one thing the gateway was for: one origin for the frontend and
+`/api`. Dependabot comes with the platform template's configuration, so there is one place for it.
+
+</details>
+
+### 2. Why is the CSP a CloudFront response headers policy, not a header the API sends?
+
+<details>
+<summary>Answer</summary>
+
+The CSP protects the page, and the page (`index.html` and its assets) is served by CloudFront from its static origin,
+never by the API. A header set by the API would reach only the `/api` answers, which the browser does not render as pages. A
+response headers policy is attached to the distribution, so every file it serves gets it, together with HSTS and the
+other security headers, in the same Terraform as the distribution.
+
+</details>
+
+### 3. Locally the dashboard says "fake provider ... demo, no AI", yet the list shows an "AI" badge. Is that a contradiction?
+
+<details>
+<summary>Answer</summary>
+
+The badge answers "who set these tags: the tagging step or a person?", and its meaning must not change between
+environments, or a screenshot from one would mislead in the other. Which tagging step it was (keyword rules locally, a
+Bedrock model in the cloud) is said once, in the dashboard's "Tagged by" line, and in each item's detail ("Tagged by
+fake, prompt fake-1").
+
+</details>
+
+### 4. The "Tagged by" line needed the model and prompt of the tagged items. Why was no new endpoint or field added?
+
+<details>
+<summary>Answer</summary>
+
+`GET /api/tag-versions` already returns them: each model and prompt version with its item count, open to analysts too.
+The reprocessing page used it; the hook moved from the admin queries to the feedback queries so the dashboard can use it
+without importing an admin module. A new field in `/api/stats` would have meant a backend change, a new OpenAPI type
+and more tests for the same numbers.
+
+</details>
+
+### 5. What happens if the platform creates the queue with `maxReceiveCount = 10` while the worker has `SQS_MAX_RECEIVES=5`?
+
+<details>
+<summary>Answer</summary>
+
+The worker refuses to start: at start it reads the queue's redrive policy and compares the two. The settings check that
+a stuck item is sent again only after its first message can no longer be delivered
+(`QUEUE_STALE_MINUTES` > `SQS_VISIBILITY_SECONDS` × `SQS_MAX_RECEIVES`). With 10 real deliveries instead of 5 that rule
+would be wrong: the first message could still come back after the second was sent, and the item would be tagged
+twice (with Bedrock, paid twice). It is item 2 of "Before the platform".
+
+</details>
+
+### 6. Why does the worker's `/readyz` turn 503 after three refusals from the provider, while its `/healthz` stays 200?
+
+<details>
+<summary>Answer</summary>
+
+Three non-retryable refusals in a row (a wrong model ID, missing access) mean a configuration problem. A restart would
+not fix it, so the liveness probe (`/healthz`, "the loop is still going round") stays green and Kubernetes does not
+restart the pod in a loop. Not ready shows the problem in the pod's status for a person to see. A new pod starts ready,
+so the signal never blocks a rollout.
 
 </details>

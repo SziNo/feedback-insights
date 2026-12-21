@@ -3,6 +3,104 @@
 Every phase in order: what was built, why (each decision with its rejected alternatives), how it works, and what came
 out. Each phase ends with its important files, whole, under "The code, with its comments".
 
+## How to read these notes
+
+The notes are long because every phase keeps its code. For the story, read each phase's first three parts ("What was
+built", "Why", "How it works") and its "Results"; open "The code, with its comments" only for the file you want. The
+summaries below say where to start. Decisions taken later win over earlier ones; where a later phase changed an
+earlier decision, it says so.
+
+- **[A0](#phase-a0-the-repository):** The repository, the rules (`CLAUDE.md`) and the decisions taken before any code:
+  Python 3.14, MySQL 9.7, the fictional company Ohmora, two roles, the auth design and the phase plan.
+- **[A1](#phase-a1-backend-skeleton-minimal-ci-ruleset):** A FastAPI skeleton that already keeps the platform contract
+  (settings, JSON logs, `/healthz`, `/readyz`, `/metrics`, the client IP, graceful shutdown, a non-root read-only
+  image), with CI and the `main` ruleset.
+- **[A2](#phase-a2-data-model-alembic-the-generator):** The core tables with Alembic and a `migrate` command, and the
+  seeded generator that writes 4,000 sample items with planted trends and a ground truth.
+- **[A3](#phase-a3-login-two-roles-sessions-csrf-user-management):** Login with server-side sessions, CSRF tokens and
+  failed-login limits per account and per IP; the admin and analyst roles, user management and `create-admin`.
+- **[A4](#phase-a4-import-list-with-filters-fulltext-search-the-mismatch-filter-export):** The CSV import with a dry
+  run, the filtered list, FULLTEXT search, the mismatch filter (stars against the AI's sentiment) and the CSV export
+  with CSV-injection protection.
+- **[A5a](#phase-a5a-provider-interface-the-fake-provider-masking-eval):** The provider interface, the keyword-based
+  `fake` provider, the masking of e-mail addresses and phone numbers, and the `eval` command against the ground truth.
+- **[A5b](#phase-a5b-migration-0004-sqs-elasticmq-the-worker-idempotency-the-dead-letter-queue):** The worker: a
+  dispatcher that uses the `new` status as an outbox, SQS (ElasticMQ locally), idempotent processing, and the
+  dead-letter queue's drain to `failed`.
+- **[A6](#phase-a6-the-bedrock-provider):** The `bedrock` provider (Amazon Nova Lite through Converse, EU profile) with
+  its own retries under a time budget, error kinds, a cost estimate, and paid eval runs by Szino with their results and
+  the real cost.
+- **[A7](#phase-a7-human-corrections-reprocessing-the-weekly-digest):** Human corrections that the AI never overwrites,
+  reprocessing of an old prompt's or model's items with a dry run and an estimate, and the weekly digest from templates.
+- **[A8a](#phase-a8a-the-frontends-frame-the-login-the-list-the-detail-with-the-correction):** The React frontend's
+  frame: the login with the forced password change, the list with filters, search and export, and the item's detail with
+  the correction; the API types generated from OpenAPI.
+- **[A8b](#phase-a8b-the-dashboard-the-mismatch-view-the-digests-import-reprocessing-users):** `GET /api/stats` (every
+  number a list total) and the dashboard, the mismatch view, the digests, and the admin pages for import, reprocessing
+  and users.
+- **[A9](#phase-a9-the-wrap-up):** The wrap-up: the gateway, the CSP and Dependabot moved to the platform repository on
+  purpose; this guide and the list below; the AI made visible in the UI (an AI or Human badge, the dashboard's "Tagged
+  by" line).
+
+## Before the platform
+
+Everything the earlier phases left for the platform phase, in one place. The platform repository (made from
+[`SziNo/eks-platform-template`](https://github.com/SziNo/eks-platform-template)) takes these over; each item links to
+where it was decided.
+
+1. **The worker's IAM role (Pod Identity).** On the main queue `sqs:SendMessage`, `sqs:ReceiveMessage`,
+   `sqs:DeleteMessage`, `sqs:ChangeMessageVisibility` and `sqs:GetQueueAttributes` (the start check); on the
+   dead-letter queue `sqs:ReceiveMessage` and `sqs:DeleteMessage`. For Bedrock `bedrock:InvokeModel` on the inference
+   profile and on the foundation model in every destination Region of the profile (for Nova Lite `eu-central-1`,
+   `eu-north-1`, `eu-west-1`, `eu-west-3`); an SCP that blocks one of them makes calls fail. The api needs neither SQS
+   nor Bedrock. ([A5a](#phase-a5a-provider-interface-the-fake-provider-masking-eval),
+   [A5b](#phase-a5b-migration-0004-sqs-elasticmq-the-worker-idempotency-the-dead-letter-queue),
+   [A6](#phase-a6-the-bedrock-provider))
+2. **`maxReceiveCount` equals `SQS_MAX_RECEIVES`.** Terraform creates the main queue with a redrive policy to the
+   dead-letter queue whose `maxReceiveCount` is the worker's `SQS_MAX_RECEIVES` (5 locally); otherwise the worker
+   refuses to start. ([A5b](#phase-a5b-migration-0004-sqs-elasticmq-the-worker-idempotency-the-dead-letter-queue))
+3. **The real client IP for the per-IP login limit.** `TRUSTED_PROXY_CIDRS` must cover the hops in front of the app
+   (CloudFront → load balancer → Envoy), or every user shares one "IP" and 20 failed logins lock everybody out for
+   15 minutes. Live test: two clients appear with two different `ip` values in the request log.
+   ([A1](#phase-a1-backend-skeleton-minimal-ci-ruleset), [A3](#phase-a3-login-two-roles-sessions-csrf-user-management))
+4. **A 10 MiB upload through the whole chain.** CloudFront, the VPC origin and Envoy each have a body-size limit and a
+   timeout; try a 10 MiB import live, end to end.
+   ([A4](#phase-a4-import-list-with-filters-fulltext-search-the-mismatch-filter-export))
+5. **The CSP as a CloudFront response headers policy,** with the other security headers (HSTS,
+   `X-Content-Type-Options: nosniff`, `Referrer-Policy`), and `frame-ancestors 'none'` in the CSP. The build has no
+   inline script and loads nothing from another origin, so a strict `'self'` policy should fit; check it in a browser,
+   the dashboard's charts included. ([A9](#phase-a9-the-wrap-up))
+6. **Dependabot** from the template's configuration, with entries for `apps/api` (uv), `apps/frontend` (npm), the
+   Dockerfile's base images (pinned by digest) and the GitHub Actions (pinned by SHA).
+   ([A0](#phase-a0-the-repository), [A9](#phase-a9-the-wrap-up))
+7. **The Bedrock model.** Nova Lite (`eu.amazon.nova-lite-v1:0`) needs no form; for Claude Haiku 4.5 the account owner
+   submits Anthropic's use case form once, and the IAM resources change to its profile and Regions. The model ID is
+   `BEDROCK_MODEL_ID`. ([A6](#phase-a6-the-bedrock-provider))
+8. **botocore's log level.** botocore's info line names the credential source (no secret, but it does not belong in
+   the logs); set its logger to warning. ([A6](#phase-a6-the-bedrock-provider))
+9. **The api's AI settings, for the estimate.** The reprocessing estimate runs in the api, with the api's own
+   `AI_PROVIDER` and `BEDROCK_*` values; give the api the worker's values, or the estimate is for the wrong model. The
+   api never calls Bedrock. ([A7](#phase-a7-human-corrections-reprocessing-the-weekly-digest))
+10. **RDS MySQL 9.7** in `eu-west-1` on `db.t4g.micro`: check that the version and the class are offered together; RDS
+    requires TLS. ([A0](#phase-a0-the-repository))
+11. **One-off Kubernetes Jobs:** `migrate` before every deploy (with GitOps, a PreSync hook), never at the app's start;
+    `create-admin` once; the sample import once. The sample data is not in the image, so the import Job needs it from
+    somewhere else (for example a ConfigMap or an init container that downloads it), or the sample is imported through
+    the API's upload. ([A2](#phase-a2-data-model-alembic-the-generator),
+    [A3](#phase-a3-login-two-roles-sessions-csrf-user-management),
+    [A4](#phase-a4-import-list-with-filters-fulltext-search-the-mismatch-filter-export))
+12. **`COOKIE_SECURE=true`** in the cloud. It is the default; only the local compose turns it off, for plain http.
+    ([A3](#phase-a3-login-two-roles-sessions-csrf-user-management))
+13. **Probes.** api: `/healthz` (the process answers; never the database) as the liveness probe, `/readyz` (`SELECT 1`;
+    503 when the database does not answer) as the readiness probe. worker (its own small server, port 8080):
+    `/healthz` fails only when the loop has not started a round for `SQS_VISIBILITY_SECONDS` + 60 seconds (a hung
+    call), so a database outage does not restart it; `/readyz` is 503 when the database does not answer, or after three
+    non-retryable provider refusals in a row (a wrong model ID, missing access), which a restart would not fix: it shows
+    in the pod's status and does not gate a rollout. All probe paths are outside `/api`, so CloudFront never forwards
+    them. ([A1](#phase-a1-backend-skeleton-minimal-ci-ruleset),
+    [A5b](#phase-a5b-migration-0004-sqs-elasticmq-the-worker-idempotency-the-dead-letter-queue),
+    [A6](#phase-a6-the-bedrock-provider))
+
 ---
 
 ## Phase A0: the repository
@@ -17724,4 +17822,222 @@ export function UsersPage() {
     </div>
   );
 }
+```
+
+## Phase A9: the wrap-up
+
+The original A9 (the full `docker compose` with a local nginx gateway, and Dependabot) is not built: this repository is
+the app only, and everything DevOps goes to the platform repository (Szino's decision before the plan). Instead, a
+small closing phase: the README's final state, a reading guide and the "Before the platform" list at the top of these
+notes, a summary of the experiment in the log, and the AI made visible in the UI.
+
+### What was built
+
+- **The AI is visible:** an **AI** badge next to an item's tags while they are the model's, **Human** once a person
+  corrected them (it replaces the "Human reviewed" badge), in the list and in the detail; on the dashboard, a "Tagged
+  by" line with the provider, the model, the prompt version and the item count, locally
+  "the fake provider (prompt fake-1): demo, no AI".
+- **The README:** the final status, A9 in the phase table, why the gateway, the CSP and Dependabot moved to the
+  platform repository, and a "Where is the AI?" section.
+- **These notes:** [How to read these notes](#how-to-read-these-notes) (a table of contents with a summary per phase)
+  and [Before the platform](#before-the-platform), thirteen items in one place, each linked to the phase that decided
+  it. The last four (RDS 9.7, the one-off Jobs, `COOKIE_SECURE`, the probes) are Szino's additions to the plan.
+- **The log:** this phase, and "The experiment, summed up" at its end. Reading the whole log for it showed one A6
+  paragraph pasted into four earlier phases; it was removed from them.
+- **Stale references** to the A9 gateway fixed in `docker-compose.yml`, `apps/frontend/README.md` and an A8a check
+  question.
+- **`CLAUDE.md`** (Szino's request after the pull request was opened): the phase line lists the phases as built, with
+  A9 as the wrap-up and the gateway, the CSP and Dependabot in the platform repository; the default model is Amazon
+  Nova Lite (`eu.amazon.nova-lite-v1:0`, prompt `bedrock-3`), Claude Haiku 4.5 the alternative that needs the use case
+  form.
+
+### Why: the decisions
+
+**What moved to the platform repository** (Szino's decision)
+
+- **No local gateway.** On AWS, CloudFront serves the build and sends `/api/*` through the VPC origin to Envoy. A local
+  nginx would imitate that chain with different limits and headers, so a test against it proves little about the real
+  one, and it would be one more thing to keep in step. Vite's dev proxy already gives what the gateway was for locally:
+  one origin for the page and `/api`. **Rejected:** building it anyway "for completeness".
+- **The CSP is a CloudFront response headers policy.** The page is served by CloudFront, never by the API, so a header
+  from the API would protect nothing that a browser renders. The policy sits next to the distribution, in the same
+  Terraform. A check of the build: `index.html` has no inline script (one module script and one stylesheet from
+  `/assets`), and the bundles load nothing from another origin, so a strict `'self'` policy should fit.
+- **Dependabot comes from the template's configuration,** with entries for `apps/api` (uv), `apps/frontend` (npm), the
+  base images and the actions. **Rejected:** a `dependabot.yml` here as well (two configurations for the same code).
+
+**The visible AI**
+
+- **One badge, two values,** in the place where the tags are: a reader sees who set a tag without opening anything.
+  "AI" only for `done` items (a `new`, `queued` or `failed` item has no tags to attribute); "Human" wins over the
+  status, because the AI never overwrites a correction.
+- **The badge says "AI" with the fake provider too.** It answers "the tagging step or a person?", and that meaning must
+  not change between environments. Which tagging step it was is said once, in the dashboard's line. **Rejected:** a
+  "Demo" badge text with the fake provider.
+- **No API change.** The list's items have no `modelId`, so the badge does not name the model; the detail page already
+  does ("Tagged by …, prompt …"). The dashboard's line uses the existing `GET /api/tag-versions` (model, prompt version,
+  count; open to every logged-in user). Its hook moved from the admin queries to `feedback/queries.ts`, so the
+  dashboard does not import an admin module. **Rejected:** `modelId` and `promptVersion` in the list's answer (a
+  backend change and a new OpenAPI type for a tooltip); a new field in `/api/stats` (the endpoint exists).
+- **The line stands above the filters,** not above the key numbers as the plan said: it counts every item and the
+  filters do not apply to it, and the filter row is meant to scope everything below it.
+- **A backend test now pins that analysts may read `/api/tag-versions`;** until now only the admin's reprocessing page
+  used it, and only an admin test called it.
+
+### How it works
+
+```text
+item.humanReviewed ── true ──▶ [Human]
+        │ false
+item.status == "done" ── true ──▶ [AI]
+        │ false
+        ▼
+     (no badge)
+
+dashboard ──GET /api/tag-versions──▶ [{modelId, promptVersion, items}, ...]
+   modelId "fake" ──▶ "Tagged by the fake provider (prompt fake-1): demo, no AI. 4,000 items."
+   otherwise      ──▶ "Tagged by Amazon Bedrock, eu.amazon.nova-lite-v1:0, prompt bedrock-3. 3,990 items."
+```
+
+### Results
+
+- **Frontend tests:** 108 in 15 files, about 3.5 seconds (104 in A8b). New: the list's AI/Human/none badges (1), the
+  dashboard's line with the fake provider, with Bedrock and a second version, and with nothing tagged (3). Changed:
+  "Human reviewed" became "Human" in two tests; the detail test checks "AI" before the correction and its absence after.
+- **Backend tests:** 526 (525 in A8b; new: `test_tag_versions_are_open_to_analysts`), against MySQL 9.7 and
+  ElasticMQ.
+- **Mutations:** each broke at least one test: "AI" for every status but `failed` (1 failed), "Human" only when the
+  status is not `done` (3), the fake branch of the dashboard's line never taken (2), `/api/tag-versions` for admins
+  only (1).
+- **Build:** main JavaScript 412 kB (127 kB gzip), the dashboard's chunk 443 kB (125 kB gzip), CSS 22 kB (5.1 kB gzip):
+  unchanged from A8b within a kilobyte.
+- **Checks, each with exit code 0:** backend ruff, ruff format, mypy (strict, 110 files) and pytest (526, about
+  68 seconds); frontend ESLint with Prettier, `tsc`, Vitest and the build; the image built (under its own tag) and its
+  smoke test passed; actionlint; zizmor (locally `--offline`); Prettier on every Markdown and YAML file.
+- **Not done:** a click-through in a real browser (no browser tool in this session), and a look at the line against
+  Szino's running stack (it needs a login). The pages were checked in jsdom; the endpoint by the backend tests.
+
+### The code, with its comments
+
+`apps/frontend/src/feedback/TagBadges.tsx` (the new badge; the rest of the file is unchanged):
+
+```tsx
+/**
+ * Who set an item's tags: "Human" once a person corrected them, "AI" while
+ * they are the model's own, nothing before the item is tagged. It sits next to
+ * the tags, so nobody mistakes a model's guess for a person's judgement.
+ */
+export function TagSourceBadge({
+  status,
+  humanReviewed,
+}: {
+  status: Status;
+  humanReviewed: boolean;
+}) {
+  // A correction is checked first: the AI never overwrites it, so a person's
+  // tags stay the item's tags whatever its status says.
+  if (humanReviewed) {
+    return (
+      <Badge
+        tone="accent"
+        title="A person set these tags; the AI never overwrites them."
+      >
+        Human
+      </Badge>
+    );
+  }
+  if (status !== "done") return null;
+  return (
+    <Badge title="Set by the AI model; a person can correct them.">AI</Badge>
+  );
+}
+```
+
+`apps/frontend/src/dashboard/TaggedBy.tsx`:
+
+```tsx
+import type { TagVersion } from "../api/types";
+import { useTagVersions } from "../feedback/queries";
+import { formatCount } from "../ui/format";
+
+/** The fake provider's model ID (`ai/estimate.py`, FAKE_MODEL_ID). */
+const FAKE_MODEL_ID = "fake";
+
+function Version({ version }: { version: TagVersion }) {
+  const prompt = version.promptVersion ? `prompt ${version.promptVersion}` : "";
+  const items = `${formatCount(version.items)} ${version.items === 1 ? "item" : "items"}`;
+  // Locally every tag comes from keyword rules. Saying so here, once, keeps a
+  // demo from being read as the model's work.
+  if (version.modelId === FAKE_MODEL_ID) {
+    return (
+      <>
+        the <strong>fake provider</strong> ({prompt}): demo, no AI. {items}.
+      </>
+    );
+  }
+  return (
+    <>
+      <strong>Amazon Bedrock</strong>, <code>{version.modelId}</code>
+      {prompt && `, ${prompt}`}. {items}.
+    </>
+  );
+}
+
+/**
+ * One line on who tagged the items: the provider, the model and the prompt
+ * version, from `/api/tag-versions`. It counts every item, so it stands above
+ * the filters, which do not apply to it.
+ */
+export function TaggedBy() {
+  const versions = useTagVersions();
+  if (versions.isPending) return null;
+
+  let body;
+  if (versions.isError) {
+    body = <>Which model tagged the items could not be loaded.</>;
+  } else if (versions.data.length === 0) {
+    body = <>No item has been tagged yet.</>;
+  } else {
+    body = (
+      <>
+        Tagged by{" "}
+        {versions.data.map((v, i) => (
+          <span key={`${v.modelId}\u0000${v.promptVersion ?? ""}`}>
+            {i > 0 && " Also by "}
+            <Version version={v} />
+          </span>
+        ))}
+      </>
+    );
+  }
+  return <p className="mb-4 text-sm text-muted">{body}</p>;
+}
+```
+
+`apps/frontend/src/feedback/queries.ts` (the moved hook):
+
+```ts
+/**
+ * Which model and prompt versions tagged the items. Here, not with the admin
+ * queries, because the dashboard shows it to analysts too.
+ */
+export function useTagVersions() {
+  return useQuery({
+    queryKey: ["tag-versions"],
+    queryFn: ({ signal }) => api<TagVersion[]>("/tag-versions", { signal }),
+  });
+}
+```
+
+`apps/api/tests/test_reprocess.py` (the new test):
+
+```python
+def test_tag_versions_are_open_to_analysts(new_client: NewClient, db: Engine) -> None:
+    # The dashboard's "Tagged by" line reads them for every user, not only for
+    # the admin's reprocessing page.
+    mixed_items(db)
+    client, _ = logged_in(new_client, db, Role.ANALYST)
+    response = client.get("/api/tag-versions")
+    assert response.status_code == 200, response.text
+    assert [v["promptVersion"] for v in response.json()] == ["fake-0", "fake-1"]
 ```

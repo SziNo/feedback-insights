@@ -2,7 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 import { apiError, item, loggedIn, page } from "../test/fixtures";
-import { renderApp } from "../test/render";
+import { renderApp, required } from "../test/render";
 import { server } from "../test/server";
 
 /** Records the query of every list request. */
@@ -31,6 +31,38 @@ describe("the feedback list", () => {
     expect(within(list).getByText("Delivery")).toBeInTheDocument();
     expect(screen.getByText("60 items match.")).toBeInTheDocument();
     expect(screen.getByText("Page 1 of 3")).toBeInTheDocument();
+  });
+
+  it("says next to the tags who set them: the AI or a person", async () => {
+    listRequests(() =>
+      HttpResponse.json(
+        page([
+          item({ id: 1, excerpt: "Tagged by the model." }),
+          item({ id: 2, excerpt: "Corrected.", humanReviewed: true }),
+          item({
+            id: 3,
+            excerpt: "Not tagged yet.",
+            status: "new",
+            sentiment: null,
+            urgency: null,
+            topics: [],
+          }),
+        ]),
+      ),
+    );
+    renderApp("/feedback");
+    const list = await screen.findByRole("list", { name: "Feedback items" });
+    const [ai, human, untagged] = within(list).getAllByRole("listitem");
+    expect(within(required(ai)).getByText("AI")).toBeInTheDocument();
+    expect(within(required(ai)).queryByText("Human")).not.toBeInTheDocument();
+    expect(within(required(human)).getByText("Human")).toBeInTheDocument();
+    expect(within(required(human)).queryByText("AI")).not.toBeInTheDocument();
+    expect(
+      within(required(untagged)).queryByText("AI"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(required(untagged)).queryByText("Human"),
+    ).not.toBeInTheDocument();
   });
 
   it("sends the URL's filters to the API", async () => {

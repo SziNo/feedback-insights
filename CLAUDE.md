@@ -76,12 +76,19 @@ Report results honestly: a check that could not run is "not run" with the reason
 
 - Python **3.14**, FastAPI, SQLAlchemy 2, Alembic, PyMySQL (+ `cryptography` for `caching_sha2_password`).
 - MySQL **9.7 LTS**, locally and in tests (`docker run ... mysql:9.7 -p 3307:3306`, `TEST_DATABASE_URL`).
-- AI: Amazon Bedrock Converse, **Claude Haiku 4.5** through the `eu.` inference profile by default; the model ID comes
-  from an environment variable.
+- AI: Amazon Bedrock Converse, **Amazon Nova Lite** through the EU inference profile by default
+  (`eu.amazon.nova-lite-v1:0`, prompt `bedrock-3`); the model ID comes from an environment variable (`BEDROCK_MODEL_ID`).
+  Claude Haiku 4.5 is the documented alternative; it needs Anthropic's use case form, submitted once by the account
+  owner in the Bedrock console.
 - Queue: SQS + DLQ; locally ElasticMQ.
 
 ## Phases
 
 A0 repository · A1 backend skeleton, minimal CI, ruleset · A2 data model, generator · A3 login and roles · A4 import,
-list, search, export · A5 fake provider, masking, queue, worker, eval · A6 Bedrock provider · A7 corrections,
-reprocessing, digest · A8 frontend · A9 full compose, Dependabot · (A10) natural-language filter, AI digest paragraph.
+list, search, export · A5a provider interface, fake provider, masking, eval · A5b queue, worker, dead-letter queue ·
+A6 Bedrock provider · A7 corrections, reprocessing, digest · A8a frontend frame, login, list, detail · A8b dashboard,
+mismatch view, digests, admin pages · A9 wrap-up: docs, the platform hand-over list, the visible AI · (A10)
+natural-language filter, AI digest paragraph.
+
+The gateway, the CSP (a CloudFront response headers policy) and Dependabot are not in this repository: they belong to
+the platform repository (see "Before the platform" in the notes).

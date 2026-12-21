@@ -1,7 +1,7 @@
 # Feedback Insights frontend
 
 A static React app. It calls the backend only under relative `/api/...` paths, so the same build works behind Vite's
-dev proxy, the local gateway (A9) and CloudFront (later): one origin, the session cookie and no CORS.
+dev proxy and behind CloudFront on AWS (set up in the platform repository): one origin, the session cookie and no CORS.
 
 | Part          | Choice                                                                                  |
 | ------------- | --------------------------------------------------------------------------------------- |

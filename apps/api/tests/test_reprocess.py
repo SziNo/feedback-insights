@@ -385,3 +385,13 @@ def test_tag_versions_count_items_and_what_a_reprocessing_would_take(
         # done, reviewed, queued, processing: only "done" would be taken.
         {"modelId": "fake", "promptVersion": "fake-1", "items": 4, "reprocessable": 1},
     ]
+
+
+def test_tag_versions_are_open_to_analysts(new_client: NewClient, db: Engine) -> None:
+    # The dashboard's "Tagged by" line reads them for every user, not only for
+    # the admin's reprocessing page.
+    mixed_items(db)
+    client, _ = logged_in(new_client, db, Role.ANALYST)
+    response = client.get("/api/tag-versions")
+    assert response.status_code == 200, response.text
+    assert [v["promptVersion"] for v in response.json()] == ["fake-0", "fake-1"]

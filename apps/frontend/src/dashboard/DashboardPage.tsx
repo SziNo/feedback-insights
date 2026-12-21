@@ -28,6 +28,7 @@ import {
   useStats,
   useUrgent,
 } from "./queries";
+import { TaggedBy } from "./TaggedBy";
 import { SentimentChart } from "./SentimentChart";
 import { TopicChart } from "./TopicChart";
 
@@ -123,6 +124,7 @@ export function DashboardPage() {
         title="Dashboard"
         description="What customers wrote about, and how they felt. Every number opens the items behind it."
       />
+      <TaggedBy />
 
       {/* One row of filters above everything they scope. */}
       <form

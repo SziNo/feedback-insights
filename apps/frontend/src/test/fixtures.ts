@@ -5,6 +5,7 @@ import type {
   FeedbackPage,
   SessionOut,
   Stats,
+  TagVersion,
   Topic,
   User,
 } from "../api/types";
@@ -192,12 +193,23 @@ export function stats(overrides: Partial<Stats> = {}): Stats {
   };
 }
 
+/** The local stack's answer: every item tagged by the fake provider. */
+export const FAKE_TAG_VERSIONS: TagVersion[] = [
+  {
+    modelId: "fake",
+    promptVersion: "fake-1",
+    items: 4000,
+    reprocessable: 3990,
+  },
+];
+
 /** What the dashboard reads besides the session: its numbers, the urgent
- * items and the latest digest (none). */
+ * items, the latest digest (none) and who tagged the items. */
 export function dashboard(numbers: Stats = stats()) {
   return [
     http.get("/api/stats", () => HttpResponse.json(numbers)),
     http.get("/api/feedback", () => HttpResponse.json(page([]))),
     http.get("/api/digests", () => HttpResponse.json([])),
+    http.get("/api/tag-versions", () => HttpResponse.json(FAKE_TAG_VERSIONS)),
   ];
 }
