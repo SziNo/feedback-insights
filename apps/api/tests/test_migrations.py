@@ -21,6 +21,9 @@ CORE_TABLES = {
     "login_failure",
     "import_job",
     "export_log",
+    "tag_correction",
+    "reprocess_log",
+    "weekly_digest",
 }
 
 
@@ -55,7 +58,7 @@ def test_upgrade_twice_changes_nothing(mysql_engine: Engine) -> None:
     migrate.upgrade(mysql_engine)
     migrate.upgrade(mysql_engine)
     with mysql_engine.connect() as conn:
-        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0004"
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0005"
 
 
 def test_topic_rows_equal_the_vocabulary(mysql_engine: Engine) -> None:
@@ -90,6 +93,7 @@ def test_check_constraints_have_their_fixed_names(mysql_engine: Engine) -> None:
         "ck_app_user_failed_logins_not_negative",
         "ck_import_job_source",
         "ck_import_job_status",
+        "ck_tag_correction_field",
     }
 
 
@@ -160,4 +164,13 @@ def test_downgrade_to_0003_removes_the_queue_state(mysql_engine: Engine) -> None
     migrate.downgrade(mysql_engine, "0003")
     columns = {c["name"] for c in inspect(mysql_engine).get_columns("feedback")}
     assert not columns & {"status_changed_at", "last_error"}
+    migrate.upgrade(mysql_engine)
+
+
+def test_downgrade_to_0004_removes_the_a7_tables(mysql_engine: Engine) -> None:
+    migrate.upgrade(mysql_engine)
+    migrate.downgrade(mysql_engine, "0004")
+    tables = _tables(mysql_engine)
+    assert "feedback" in tables
+    assert not tables & {"tag_correction", "reprocess_log", "weekly_digest"}
     migrate.upgrade(mysql_engine)

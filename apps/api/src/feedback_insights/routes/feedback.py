@@ -1,4 +1,5 @@
-"""The feedback list, one item, the CSV export, and the values the filters offer.
+"""The feedback list, one item, a person's correction of its tags, the CSV export,
+and the values the filters offer.
 
 Analysts and admins alike. The list and the export take the same filter
 parameters through one dependency, and build the same query (feedback/query.py).
@@ -8,18 +9,21 @@ import csv
 import io
 import logging
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import datetime
 from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import Engine, func, select
+from pydantic import Field, StringConstraints, field_validator
+from sqlalchemy import Engine, case, func, select
 from sqlalchemy.orm import Session
 
-from feedback_insights.api_models import ApiModel, UtcDatetime
+from feedback_insights.ai.schema import MAX_TOPICS
+from feedback_insights.api_models import ApiModel, UtcDatetime, naive_utc
 from feedback_insights.auth.deps import CurrentUser, Db, Now
 from feedback_insights.errors import ApiError
+from feedback_insights.feedback.corrections import ItemNotFoundError, NewTags, correct_tags
 from feedback_insights.feedback.query import (
     FeedbackFilter,
     SearchTermsError,
@@ -29,9 +33,10 @@ from feedback_insights.feedback.query import (
     with_search,
 )
 from feedback_insights.metrics import EXPORTS
-from feedback_insights.models import ExportLog, Feedback, Topic
+from feedback_insights.models import ExportLog, Feedback, TagCorrection, Topic, User
 from feedback_insights.vocabulary import (
     Channel,
+    CorrectionField,
     Sentiment,
     Status,
     TopicCode,
@@ -146,14 +151,6 @@ def _item_out(item: Feedback) -> FeedbackItemOut:
 # --- the filter parameters ----------------------------------------------------------
 
 
-def _naive_utc(value: datetime | None) -> datetime | None:
-    # A time with a zone is converted; one without is taken as UTC, as the
-    # database holds it.
-    if value is None or value.tzinfo is None:
-        return value
-    return value.astimezone(UTC).replace(tzinfo=None)
-
-
 def feedback_filter(
     received_from: Annotated[
         datetime | None, Query(alias="from", description="received at or after (inclusive)")
@@ -170,12 +167,19 @@ def feedback_filter(
     human_reviewed: Annotated[bool | None, Query(alias="humanReviewed")] = None,
     mismatch: Annotated[bool, Query(description="stars and sentiment disagree")] = False,
     q: Annotated[str | None, Query(max_length=200, description="words in the text")] = None,
+    model_id: Annotated[
+        list[Annotated[str, StringConstraints(max_length=128)]] | None, Query(alias="modelId")
+    ] = None,
+    prompt_version: Annotated[
+        list[Annotated[str, StringConstraints(max_length=32)]] | None,
+        Query(alias="promptVersion"),
+    ] = None,
 ) -> FeedbackFilter:
     try:
         return with_search(
             FeedbackFilter(
-                received_from=_naive_utc(received_from),
-                received_to=_naive_utc(received_to),
+                received_from=naive_utc(received_from),
+                received_to=naive_utc(received_to),
                 channels=tuple(channel or ()),
                 products=tuple(product or ()),
                 sentiments=tuple(sentiment or ()),
@@ -185,6 +189,8 @@ def feedback_filter(
                 human_reviewed=human_reviewed,
                 mismatch=mismatch,
                 q=q,
+                model_ids=tuple(model_id or ()),
+                prompt_versions=tuple(prompt_version or ()),
             )
         )
     except SearchTermsError as exc:
@@ -334,11 +340,7 @@ def export_feedback(
     )
 
 
-@router.get("/{feedback_id}")
-def get_feedback(feedback_id: int, user: CurrentUser, db: Db) -> FeedbackDetailOut:
-    item = db.get(Feedback, feedback_id)
-    if item is None:
-        raise ApiError(404, "not_found", "No such feedback item.")
+def _detail_out(item: Feedback) -> FeedbackDetailOut:
     links = sorted(item.topic_links, key=lambda x: x.topic_id)
     return FeedbackDetailOut(
         id=item.id,
@@ -372,6 +374,95 @@ def get_feedback(feedback_id: int, user: CurrentUser, db: Db) -> FeedbackDetailO
     )
 
 
+@router.get("/{feedback_id}")
+def get_feedback(feedback_id: int, user: CurrentUser, db: Db) -> FeedbackDetailOut:
+    item = db.get(Feedback, feedback_id)
+    if item is None:
+        raise ApiError(404, "not_found", "No such feedback item.")
+    return _detail_out(item)
+
+
+# --- human correction ---------------------------------------------------------------
+
+
+class TagsIn(ApiModel):
+    """The whole tag set as the person leaves it, not a list of changes: the
+    request then says what the item should look like, and sending it twice
+    changes nothing the second time."""
+
+    sentiment: Sentiment
+    urgency: Urgency
+    # Zero to three, as the AI may give: the filters and the digest count the
+    # same kind of tag set whoever set it.
+    topics: list[TopicCode] = Field(max_length=MAX_TOPICS)
+
+    @field_validator("topics")
+    @classmethod
+    def _unique(cls, topics: list[TopicCode]) -> list[TopicCode]:
+        if len(topics) != len(set(topics)):
+            raise ValueError("a topic is listed twice")
+        return topics
+
+
+class CorrectionOut(ApiModel):
+    id: int
+    field: CorrectionField
+    old_value: str | None
+    new_value: str | None
+    # The model and prompt whose tag was replaced (None: the AI never tagged it).
+    model_id: str | None
+    prompt_version: str | None
+    # None once the user is deleted.
+    username: str | None
+    created_at: UtcDatetime
+
+
+@router.put("/{feedback_id}/tags")
+def correct_feedback_tags(
+    request: Request, feedback_id: int, body: TagsIn, user: CurrentUser, db: Db, now: Now
+) -> FeedbackDetailOut:
+    try:
+        correct_tags(
+            request.app.state.engine,
+            feedback_id,
+            NewTags(sentiment=body.sentiment, urgency=body.urgency, topics=frozenset(body.topics)),
+            user_id=user.id,
+            now=now,
+        )
+    except ItemNotFoundError:
+        raise ApiError(404, "not_found", "No such feedback item.") from None
+    # Read back what is stored. The request's session may still hold a
+    # REPEATABLE READ snapshot from before the correction (the login check read
+    # the user): ending its transaction lets the read below see the commit.
+    db.rollback()
+    return get_feedback(feedback_id, user, db)
+
+
+@router.get("/{feedback_id}/corrections")
+def list_corrections(feedback_id: int, user: CurrentUser, db: Db) -> list[CorrectionOut]:
+    if db.get(Feedback, feedback_id) is None:
+        raise ApiError(404, "not_found", "No such feedback item.")
+    rows = db.execute(
+        select(TagCorrection, User.username)
+        .outerjoin(User, User.id == TagCorrection.user_id)
+        .where(TagCorrection.feedback_id == feedback_id)
+        .order_by(TagCorrection.created_at.desc(), TagCorrection.id.desc())
+    ).all()
+    return [
+        CorrectionOut(
+            id=c.id,
+            field=c.field,
+            old_value=c.old_value,
+            new_value=c.new_value,
+            model_id=c.model_id,
+            prompt_version=c.prompt_version,
+            username=username,
+            created_at=c.created_at,
+        )
+        for c, username in rows
+    ]
+
+
 # --- what the filters offer ---------------------------------------------------------
 
 
@@ -395,4 +486,46 @@ def list_products(user: CurrentUser, db: Db) -> list[str]:
             .order_by(Feedback.product)
         )
         if p is not None
+    ]
+
+
+class TagVersionOut(ApiModel):
+    model_id: str
+    prompt_version: str | None
+    # Items tagged by this version, and those of them a reprocessing would take
+    # (done or failed, not reviewed by a person).
+    items: int
+    reprocessable: int
+
+
+@lists_router.get("/tag-versions")
+def list_tag_versions(user: CurrentUser, db: Db) -> list[TagVersionOut]:
+    """Which model and prompt versions tagged the items: what a reprocessing can
+    choose from. A full scan; a reprocessing is rare and the table is small."""
+    reprocessable = func.sum(
+        case(
+            (
+                Feedback.human_reviewed.is_(False)
+                & Feedback.status.in_((Status.DONE, Status.FAILED)),
+                1,
+            ),
+            else_=0,
+        )
+    )
+    rows = db.execute(
+        select(Feedback.model_id, Feedback.prompt_version, func.count(), reprocessable)
+        .where(Feedback.model_id.is_not(None))
+        .group_by(Feedback.model_id, Feedback.prompt_version)
+        .order_by(Feedback.model_id, Feedback.prompt_version)
+    ).all()
+    return [
+        TagVersionOut(
+            model_id=model_id,
+            prompt_version=prompt_version,
+            items=count,
+            reprocessable=int(ready or 0),
+        )
+        for model_id, prompt_version, count, ready in rows
+        # Never None (the WHERE above); the check tells the type checker so.
+        if model_id is not None
     ]

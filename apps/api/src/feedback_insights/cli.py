@@ -1,8 +1,7 @@
 """The single entry point of the image: `feedback-insights <command>`.
 
 One image runs as several processes on the platform (api, worker, migrate,
-cleanup, import-csv and eval now; digest in a later phase); the command decides
-which.
+cleanup, digest, import-csv and eval); the command decides which.
 argparse is enough for a few subcommands and adds no dependency.
 """
 
@@ -20,11 +19,13 @@ from pydantic import ValidationError
 
 from feedback_insights import admin_cli, migrate
 from feedback_insights.ai import eval as ai_eval
-from feedback_insights.ai.masking import mask_pii
+from feedback_insights.ai.estimate import cost_usd
+from feedback_insights.ai.estimate import estimate as estimate_cost
 from feedback_insights.ai.provider import log_masking, make_provider
 from feedback_insights.ai.schema import Usage
 from feedback_insights.app import create_app
 from feedback_insights.db import create_db_engine, utc_now
+from feedback_insights.digest import compute as digest
 from feedback_insights.generator import generate as gen
 from feedback_insights.generator import trends
 from feedback_insights.generator.write import write_all
@@ -208,6 +209,47 @@ def run_cleanup() -> None:
     logging.getLogger("cleanup").info("cleanup done", extra={"deleted": deleted})
 
 
+# The most weeks one digest run writes: two years, enough to backfill the sample.
+MAX_DIGEST_WEEKS = 104
+
+
+def run_digest(week: date | None, weeks: int) -> None:
+    """Write the digest of one week (default: the last full week), or of
+    `weeks` weeks ending with it. A CronJob runs it every Monday; running it
+    again rewrites the same weeks with the latest data."""
+    settings = load_settings(Settings)
+    configure_logging(settings.log_level)
+    log = logging.getLogger("digest")
+    now = utc_now()
+    last = digest.week_start(week) if week is not None else digest.last_full_week(now.date())
+    engine = create_db_engine(settings)
+    written = []
+    try:
+        for back in range(weeks - 1, -1, -1):
+            result = digest.write(engine, last - back * digest.WEEK, now)
+            log.info(
+                "digest written",
+                extra={
+                    "weekStart": result.week_start.isoformat(),
+                    "items": result.items,
+                    "tagged": result.tagged,
+                },
+            )
+            written.append(
+                {
+                    "weekStart": result.week_start.isoformat(),
+                    "items": result.items,
+                    "tagged": result.tagged,
+                }
+            )
+    except Exception:
+        log.exception("digest failed")
+        raise SystemExit(1) from None
+    finally:
+        engine.dispose()
+    print(json.dumps({"weeks": written}))
+
+
 def run_import_csv(path: Path, dry_run: bool) -> None:
     """The API's import, from a file: for loading the sample data or a first
     export without logging in. The same checks, the same report, a job with
@@ -268,14 +310,6 @@ def run_import_csv(path: Path, dry_run: bool) -> None:
 MAX_PAID_EVAL_ITEMS = 1000
 
 
-def _cost_usd(usage: Usage, settings: AiSettings) -> float:
-    return round(
-        usage.input_tokens / 1e6 * settings.bedrock_price_input_per_mtok
-        + usage.output_tokens / 1e6 * settings.bedrock_price_output_per_mtok,
-        4,
-    )
-
-
 def run_eval(
     data_dir: Path, sample: int | None, seed: int, which: str | None, confirmed: bool
 ) -> None:
@@ -309,22 +343,7 @@ def run_eval(
     run = {"split": which, "sample": sample, "seed": seed}
 
     if settings.ai_provider == "bedrock":
-        from feedback_insights.ai.bedrock import estimate_usage
-
-        masked = [i.model_copy(update={"text": mask_pii(i.text)}) for i in chosen]
-        usage = estimate_usage(
-            masked if settings.mask_pii else chosen,
-            settings.ai_batch_size,
-            settings.bedrock_model_id,
-        )
-        estimate = {
-            "items": len(chosen),
-            "calls": usage.calls,
-            "inputTokens": usage.input_tokens,
-            "outputTokens": usage.output_tokens,
-            "costUsd": _cost_usd(usage, settings),
-            "modelId": settings.bedrock_model_id,
-        }
+        estimate = estimate_cost(chosen, settings).as_json()
         if not confirmed:
             # Only the estimate, and nothing is called: the paid run needs a
             # second, deliberate command.
@@ -341,7 +360,7 @@ def run_eval(
         mask=settings.mask_pii,
     )
     if settings.ai_provider == "bedrock":
-        report["costUsd"] = _cost_usd(
+        report["costUsd"] = cost_usd(
             Usage(
                 input_tokens=report["usage"]["inputTokens"],
                 output_tokens=report["usage"]["outputTokens"],
@@ -406,6 +425,19 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="with a paid provider: really call it (without it only the estimate is printed)",
     )
+    weekly = commands.add_parser("digest", help="write the weekly digest")
+    weekly.add_argument(
+        "--week",
+        type=date.fromisoformat,
+        default=None,
+        help="any day of the (last) week to write (default: the last full week)",
+    )
+    weekly.add_argument(
+        "--weeks",
+        type=_positive_int,
+        default=1,
+        help=f"also the weeks before it, this many in all (at most {MAX_DIGEST_WEEKS})",
+    )
     generate = commands.add_parser("generate", help="write the sample CSV files")
     generate.add_argument("--seed", type=int, default=gen.DEFAULT_SEED)
     generate.add_argument(
@@ -432,6 +464,10 @@ def main(argv: list[str] | None = None) -> None:
         run_import_csv(args.file, args.dry_run)
     elif args.command == "eval":
         run_eval(args.data_dir, args.sample, args.seed, args.split, args.yes)
+    elif args.command == "digest":
+        if args.weeks > MAX_DIGEST_WEEKS:
+            parser.error(f"--weeks: at most {MAX_DIGEST_WEEKS}")
+        run_digest(args.week, args.weeks)
     elif args.command == "generate":
         run_generate(args.seed, args.end_date, args.count, args.out_dir)
 

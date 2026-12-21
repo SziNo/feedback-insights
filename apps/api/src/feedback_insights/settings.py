@@ -123,6 +123,11 @@ class Settings(AiSettings):
     # sample's 4,000 rows are about 0.6 MB.
     import_max_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
     import_max_rows: int = Field(default=50_000, ge=1, le=500_000)
+    # The most items one reprocessing may put back. With Bedrock every ten items
+    # are a paid call (about $0.04 per 1,000 with Nova Lite); a filter left empty
+    # by mistake must not send the whole table. Also bounds the dry run's
+    # estimate, which reads the selected texts.
+    reprocess_max_items: int = Field(default=5_000, ge=1, le=100_000)
 
     port: int = Field(default=8080, ge=1, le=65535)
 

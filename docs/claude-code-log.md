@@ -426,3 +426,55 @@ bad_sort` for relevance without a search.
   the credential source (a file path, no secret), noted for the platform phase.
 - The compose run used `.env.example` under a separate project name (`fi-a6check`), taken down with its volume
   afterwards; it rebuilt the local image tags from this branch.
+
+## Phase A7: corrections, reprocessing, the weekly digest
+
+### Done on its own
+
+- Planned A7 from the brief and the notes of A2–A6 (the columns `human_reviewed`, `model_id` and `prompt_version`
+  were there for this phase; A6 had left the tagging of `failed` items to A7) and asked three questions: the digest's
+  text (templates or a model), one or two pull requests, and the guard on reprocessing.
+- Decided without asking: the correction takes the whole tag set; kept AI topics stay `ai`; a changed sentiment clears
+  the score; a corrected item becomes `done`; reprocessing goes through the `new` outbox; one estimate module for the
+  eval and the reprocessing; the digest's thresholds (four-week average, 10 items, 20 %).
+- Checked the new code with eight deliberate mutations; each broke at least one test.
+- Ran the smoke test (now with `digest`), and the whole flow on compose with the fake provider: import, correction,
+  reprocessing of 3,999 items, the digest of all 78 weeks. The digest found the generator's planted delivery jump and
+  price rise.
+
+### Corrected or added by Szino
+
+- **Before the plan:** one pull request (each one has a fixed cost); the digest with templates only, and the README and
+  the notes must say that the brief's AI digest is postponed, with the plan for it (only aggregated numbers, never a
+  customer text) in the optional A10.
+- **Reprocessing:** a dry run with an estimate and a cap, plus three additions: the confirmed run counts again and
+  returns what really went back; one reprocessing at a time (a lock, as for imports); reviewed items left out already
+  in the selection, so the estimate is exact, with a test.
+- **A6's real cost:** Cost Explorer showed $0.052 for the day of the paid runs against the estimated $0.059; written
+  into the A6 results.
+
+### Changed from the approved plan
+
+- **The correction opens its own database session** (the plan said one transaction with a row lock, nothing about the
+  session). See below.
+- **The digest command has no metric:** the plan listed none for it, and a first draft added a counter; it was removed,
+  because a CronJob process ends before Prometheus could scrape it.
+
+### Unsure or wrong
+
+- **The first correction code ran in REPEATABLE READ without noticing:** it asked the request's session for READ
+  COMMITTED, but the login check had already used the connection, and SQLAlchemy ignores the setting then. The tests
+  passed; only its warning showed it. The correction now opens its own session in READ COMMITTED, and every
+  SQLAlchemy warning now fails the tests (`filterwarnings` in `pyproject.toml`).
+- **The answer after a correction could have shown the old tags:** the request's session may hold a snapshot from
+  before the correction. It now ends its transaction before reading the item back.
+- **The digest first wrote "1 items"**: seen in its own test output, fixed with a singular rule and a test.
+- **Two test bugs on the first run:** a JSON column read back as a string, and `confirm` passed twice to one call.
+- **The digest's report shares stdout with the JSON logs** (the platform rule), so its test reads the last line, as the
+  eval's test does.
+- **`docker compose cp` into the read-only api container failed** during the compose check; the sample was imported
+  through the API instead, which is the real path anyway.
+- **The digest numbers in the notes come from the fake provider's tags,** which follow the generator's keywords; with
+  Bedrock's tags they would differ a little. Said so in the notes.
+- The compose run used `.env.example` under a separate project name (`fi-a7e2e`), taken down with its volume
+  afterwards.

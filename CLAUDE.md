@@ -84,4 +84,4 @@ Report results honestly: a check that could not run is "not run" with the reason
 
 A0 repository · A1 backend skeleton, minimal CI, ruleset · A2 data model, generator · A3 login and roles · A4 import,
 list, search, export · A5 fake provider, masking, queue, worker, eval · A6 Bedrock provider · A7 corrections,
-reprocessing, digest · A8 frontend · A9 full compose, Dependabot · (A10) natural-language filter.
+reprocessing, digest · A8 frontend · A9 full compose, Dependabot · (A10) natural-language filter, AI digest paragraph.

@@ -77,6 +77,15 @@ TOPIC_LABELS: dict[TopicCode, str] = {
 }
 
 
+class CorrectionField(StrEnum):
+    """What a person changed on an item: one correction row per changed field,
+    and one per topic added or removed."""
+
+    SENTIMENT = "sentiment"
+    URGENCY = "urgency"
+    TOPIC = "topic"
+
+
 class Role(StrEnum):
     """What a user may do: an analyst reads, filters, corrects and exports; an
     admin also imports, reprocesses and manages users."""

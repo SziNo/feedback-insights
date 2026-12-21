@@ -761,3 +761,94 @@ that were missed on `dev`. A small gap remains: the same generator wrote both ha
 fits both; the notes say the numbers measure agreement with the generator's intent, not absolute truth.
 
 </details>
+
+## Phase A7: corrections, reprocessing, the weekly digest
+
+### 1. An analyst corrects an item at the moment the worker is writing its tags. Who wins, and what does the correction log show?
+
+<details>
+<summary>Answer</summary>
+
+Both take the item's row lock first, so one waits for the other. If the worker commits first, the correction then reads
+the worker's fresh tags and logs them as the old values. If the correction commits first, the worker's write finds
+`human_reviewed = true` and changes nothing (its `UPDATE` requires `human_reviewed = false`), and the message is deleted
+as skipped. Either way the person's tags stay, and the log shows exactly what the person replaced. Both orders are
+tested (`test_corrections.py`). The correction runs in READ COMMITTED, like the worker, so its locks on the topic rows
+do not lock the gaps next to other items' rows, which could deadlock with a worker writing a neighbour.
+
+</details>
+
+### 2. Why does a corrected `new` item become `done`, and why does a changed sentiment clear the score?
+
+<details>
+<summary>Answer</summary>
+
+`done` means "has tags", and the item now has them. More important: the dispatcher picks `new` items without looking at
+`human_reviewed`, so a corrected `new` item would still be sent to the queue, only for the worker to skip it. The same
+rule lets a person tag a `failed` item, for example one whose injected text broke the model's answer every time (A6).
+The score is the AI's number for the AI's sentiment: −0.8 next to a person's "positive" would be a wrong number, and a
+person gives no score, so it becomes empty. An unchanged sentiment keeps its score.
+
+</details>
+
+### 3. The dry run said 1,200 items, the confirmed run 1,198. How can that be, and which number is logged?
+
+<details>
+<summary>Answer</summary>
+
+The confirmed run does not reuse the dry run's count: it selects again, under row locks, and puts back what it finds.
+Between the two requests a person may have corrected an item (now reviewed, so never selected), or an item may be in
+flight (only `done` and `failed` are taken). The answer and `reprocess_log` hold the number the `UPDATE` really
+changed, 1,198, and the estimate in the answer is recomputed for those items. A test changes two items between the two
+steps and checks this.
+
+</details>
+
+### 4. Why must the dry run leave out reviewed items too, if the real run would skip them anyway?
+
+<details>
+<summary>Answer</summary>
+
+Because the dry run exists for its estimate: an admin decides on the cost it shows. If it counted reviewed items, the
+estimate would be for items that are never sent, and the count would not match the run. So both steps use one
+selection function: the filter, `human_reviewed = false` and `status IN ('done', 'failed')`. A test builds one item of
+every kind and checks that the dry run's count, the estimate's items and the confirmed count are the same, and that the
+reviewed and in-flight items did not change in a single column.
+
+</details>
+
+### 5. The api never calls Bedrock. Why does it need `AI_PROVIDER` and the `BEDROCK_*` settings?
+
+<details>
+<summary>Answer</summary>
+
+For the reprocessing estimate. The api builds the same masked texts and counts the same tokens as the eval, at the
+configured model's prices; with the default `fake` it would show $0. So on the platform the api gets the worker's AI
+values (model ID, batch size, masking, prices), but no Bedrock permission: it only counts, it never calls.
+
+</details>
+
+### 6. Why does the digest compare a week with the average of the four weeks before it, and why are weeks before the first item left out?
+
+<details>
+<summary>Answer</summary>
+
+One week against the previous one jumps with every unusual week; the average of four smooths that and still follows a
+trend that lasts. Weeks before the data begins would count as zeros: then the second week of data would always look
+like "+300 %". So only baseline weeks that end after the first item are averaged, and a week with no earlier data says
+so instead of comparing. Small topics are not mentioned (fewer than 10 items), nor small changes (under 20 %).
+
+</details>
+
+### 7. The brief asked for an AI digest. Why templates now, and what will the model receive when the AI paragraph comes?
+
+<details>
+<summary>Answer</summary>
+
+Templates are free, give the same text for the same numbers, can be tested word for word, and every sentence states a
+number that can be checked. Szino decided to postpone the AI paragraph to the optional A10, and the README and the notes
+say so. When it comes, the model receives only the aggregated numbers of the week (`weekly_digest.data`), never a
+customer's text: no personal data leaves the app, and no customer can inject instructions into the prompt. Its
+paragraph would stand next to the template sentences, which stay as the facts.
+
+</details>

@@ -115,6 +115,10 @@ class FeedbackFilter:
     human_reviewed: bool | None = None
     mismatch: bool = False
     q: str | None = None
+    # Which model and prompt tagged the item: a reprocessing after a prompt
+    # change picks the items of the old version.
+    model_ids: tuple[str, ...] = ()
+    prompt_versions: tuple[str, ...] = ()
     # The search, already made safe; set from q by `with_search`.
     fulltext: str | None = field(default=None, compare=False)
 
@@ -125,7 +129,14 @@ class FeedbackFilter:
             values["from"] = self.received_from.isoformat()
         if self.received_to:
             values["to"] = self.received_to.isoformat()
-        for name in ("channels", "products", "sentiments", "urgencies", "statuses", "topics"):
+        for name in (
+            "channels",
+            "products",
+            "sentiments",
+            "urgencies",
+            "statuses",
+            "topics",
+        ):
             items = getattr(self, name)
             if items:
                 values[name] = [str(i) for i in items]
@@ -135,6 +146,10 @@ class FeedbackFilter:
             values["mismatch"] = True
         if self.q:
             values["q"] = self.q
+        if self.model_ids:
+            values["modelIds"] = list(self.model_ids)
+        if self.prompt_versions:
+            values["promptVersions"] = list(self.prompt_versions)
         return values
 
 
@@ -176,6 +191,10 @@ def build_conditions(f: FeedbackFilter) -> list[ColumnElement[bool]]:
         conditions.append(Feedback.human_reviewed.is_(f.human_reviewed))
     if f.mismatch:
         conditions.append(mismatch_condition())
+    if f.model_ids:
+        conditions.append(Feedback.model_id.in_(f.model_ids))
+    if f.prompt_versions:
+        conditions.append(Feedback.prompt_version.in_(f.prompt_versions))
     if f.fulltext is not None:
         conditions.append(_match(f.fulltext) > 0)
     return conditions
